@@ -1,0 +1,538 @@
+//! MailCore: owns the tokio runtime, SQLCipher pool, blob store, keychain.
+//! Talks to the egui thread via channels only; never blocks the UI.
+
+pub mod avatars;
+pub mod events;
+pub mod imap_ops;
+pub mod mime;
+pub mod pool;
+pub mod remote;
+pub mod session;
+pub mod workers;
+
+use events::{AttView, BodyView, Cmd, DraftView, Ev, MailAction};
+use pool::{lanes, lease, BODY_TIMEOUT, NET_TIMEOUT, SYNC_BATCH};
+use futures::StreamExt;
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use storage::blob::BlobStore;
+use storage::repository::{AccountRepository, MailboxRepository, MessageRepository, OutboxRepository, PendingActionRepository};
+use tokio::sync::mpsc;
+
+/// Bump when BodyView's shape or the reader's rendering contract changes.
+/// v1 caches carried no HTML and uncapped URLs; they must be refetched.
+pub const BODY_CACHE_VERSION: u32 = 3;
+
+pub type WorkerMap = Arc<Mutex<HashMap<String, (mpsc::Sender<email_core::sync_worker::SyncCommand>, tokio::task::JoinHandle<()>)>>>;
+
+pub struct Core {
+    pub cmd: mpsc::UnboundedSender<Cmd>,
+    pub events: std::sync::mpsc::Receiver<Ev>,
+}
+
+impl Core {
+    pub fn send(&self, cmd: Cmd) { let _ = self.cmd.send(cmd); }
+}
+
+fn emit(ui: &std::sync::mpsc::Sender<Ev>, ctx: &egui::Context, ev: Ev) {
+    let _ = ui.send(ev);
+    ctx.request_repaint();
+}
+
+pub fn spawn(ctx: egui::Context) -> Core {
+    let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<Cmd>();
+    let (ev_tx, ev_rx) = std::sync::mpsc::channel::<Ev>();
+
+    std::thread::Builder::new().name("mailcore".into()).spawn(move || {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2).enable_all().build().expect("tokio runtime");
+        rt.block_on(async move {
+            let key = match crypto::MasterKeyManager::get_or_create_key() {
+                Ok(k) => k,
+                Err(e) => {
+                    emit(&ev_tx, &ctx, Ev::Fatal(format!(
+                        "Cannot access the OS keychain.\nOn Linux run a Secret Service provider (gnome-keyring / KeePassXC).\n\n{e}")));
+                    return;
+                }
+            };
+            let dir = dirs::data_local_dir().unwrap_or_else(|| PathBuf::from(".")).join("littmaily");
+            let pool = match storage::db::init_file_pool(&dir.join("app.db"), &hex::encode(key).to_uppercase()).await {
+                Ok(p) => p,
+                Err(e) => { emit(&ev_tx, &ctx, Ev::Fatal(format!("Database init failed: {e}"))); return; }
+            };
+            let blobs = BlobStore::new(dir.join("blobs"), key);
+            if let Err(e) = blobs.init().await {
+                emit(&ev_tx, &ctx, Ev::Fatal(format!("Blob store init failed: {e}"))); return;
+            }
+            let avatars = dir.join("avatars");
+            let _ = std::fs::create_dir_all(&avatars);
+            let accounts = AccountRepository::new(&pool).list_all().await.unwrap_or_default();
+            emit(&ev_tx, &ctx, Ev::Ready { accounts });
+
+            { let p = pool.clone(); tokio::spawn(async move { let _ = storage::db::run_background_migrations(&p).await; }); }
+
+            let map: WorkerMap = Arc::new(Mutex::new(HashMap::new()));
+            workers::spawn_all(pool.clone(), blobs.clone(), ev_tx.clone(), ctx.clone(), map.clone());
+
+            while let Some(cmd) = cmd_rx.recv().await {
+                let pool = pool.clone();
+                let blobs = blobs.clone();
+                let ui = ev_tx.clone();
+                let ctx = ctx.clone();
+                let map = map.clone();
+                let avatars = avatars.clone();
+                tokio::spawn(async move { handle(cmd, pool, blobs, avatars, ui, ctx, map).await; });
+            }
+        });
+    }).expect("mailcore thread");
+
+    Core { cmd: cmd_tx, events: ev_rx }
+}
+
+async fn handle(cmd: Cmd, pool: sqlx::SqlitePool, blobs: BlobStore, avatars: std::path::PathBuf, ui: std::sync::mpsc::Sender<Ev>, ctx: egui::Context, map: WorkerMap) {
+    match cmd {
+        Cmd::RefreshAccounts => {
+            let a = AccountRepository::new(&pool).list_all().await.unwrap_or_default();
+            emit(&ui, &ctx, Ev::Accounts(a));
+        }
+        Cmd::Mailboxes(account) => {
+            let boxes = MailboxRepository::new(&pool).list_for_account(&account).await.unwrap_or_default();
+            emit(&ui, &ctx, Ev::Mailboxes { account: account.clone(), boxes });
+            // TLS+LOGIN is the dominant first-open cost. Pay it now, in the
+            // background, so the first message reuse a warm session.
+            if let Ok(Some(acc)) = AccountRepository::new(&pool).get_by_id(&account).await {
+                // Warm both lanes, but only if cold. Re-spawning on every
+                // Mailboxes call queued on the mutex behind an in-flight open.
+                for lane in [&lanes().interactive, &lanes().actions] {
+                    let warm = lane.try_lock().map(|g| g.contains_key(&account)).unwrap_or(false);
+                    if warm { continue; }
+                    let acc = acc.clone();
+                    tokio::spawn(async move {
+                        if let Ok(_l) = lease(lane, &acc).await {
+                            tracing::info!("lane warm: {}", acc.email);
+                        }
+                    });
+                }
+            }
+        }
+        Cmd::Page { account, mailbox, before, limit, reset } => {
+            let rows = MessageRepository::new(&pool)
+                .list_threads_cursor(&account, &mailbox, before, limit).await.unwrap_or_default();
+            emit(&ui, &ctx, Ev::Page { account, mailbox, rows, reset });
+        }
+        Cmd::Open { account, mailbox, uid } => open_body(&pool, &blobs, &ui, &ctx, account, mailbox, uid).await,
+        Cmd::Refetch { account, mailbox, uid } => {
+            let _ = sqlx::query("UPDATE messages SET blob_hash = NULL WHERE account_id = ? AND mailbox_name = ? AND uid = ?")
+                .bind(&account).bind(&mailbox).bind(uid)
+                .execute(&pool).await;
+            open_body(&pool, &blobs, &ui, &ctx, account, mailbox, uid).await;
+        }
+        Cmd::Act { account, mailbox, uid, action } => {
+            apply_action(&pool, &ui, &ctx, &account, &mailbox, uid, action).await;
+            emit(&ui, &ctx, Ev::Acted { account: account.clone(), mailbox: mailbox.clone(), uid, action });
+            let boxes = MailboxRepository::new(&pool).list_for_account(&account).await.unwrap_or_default();
+            emit(&ui, &ctx, Ev::Mailboxes { account, boxes });
+        }
+        Cmd::Snippets { account, mailbox, uids } => snippets(&pool, &ui, &ctx, account, mailbox, uids).await,
+        Cmd::Backfill { account, mailbox, before_uid, limit } => {
+            backfill(&pool, &ui, &ctx, account, mailbox, before_uid, limit).await;
+        }
+        Cmd::SyncNow { account, mailbox } => sync_now(&pool, &ui, &ctx, account, mailbox).await,
+        Cmd::Send { account, to, cc, bcc, subject, body, atts, draft_id } => {
+            let acc = match AccountRepository::new(&pool).get_by_id(&account).await {
+                Ok(Some(a)) => a,
+                _ => { emit(&ui, &ctx, Ev::Error("Account not found".into())); return; }
+            };
+            let raw = mime::build_mime(&acc.email, &to, &cc, &subject, &body, &atts);
+            let mut all = to.clone(); all.extend(cc); all.extend(bcc);
+            if all.is_empty() { emit(&ui, &ctx, Ev::Error("No recipients".into())); return; }
+            let scheduled = chrono::Utc::now().timestamp() + 10;
+            let repo = OutboxRepository::new(&pool);
+            match repo.enqueue(&account, &raw, &acc.email, &all, Some(&subject), Some(&body), Some(scheduled)).await {
+                Ok(m) => {
+                    if let Some(id) = draft_id { let _ = repo.delete_draft(id).await; }
+                    emit(&ui, &ctx, Ev::SendQueued(m.id));
+                }
+                Err(e) => emit(&ui, &ctx, Ev::Error(e.to_string())),
+            }
+        }
+        Cmd::CancelSend(id) => {
+            let _ = OutboxRepository::new(&pool).cancel_scheduled(id).await;
+            emit(&ui, &ctx, Ev::Info("Send cancelled".into()));
+        }
+        Cmd::SaveDraft { account, to, subject, body, id } => {
+            let acc = match AccountRepository::new(&pool).get_by_id(&account).await {
+                Ok(Some(a)) => a, _ => return,
+            };
+            let tos: Vec<String> = to.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
+            let raw = mime::build_mime(&acc.email, &tos, &[], &subject, &body, &[]);
+            match OutboxRepository::new(&pool).save_draft(&account, &raw, &acc.email, &tos, Some(&subject), Some(&body), id).await {
+                Ok(m) => emit(&ui, &ctx, Ev::DraftSaved(m.id)),
+                Err(e) => emit(&ui, &ctx, Ev::Error(e.to_string())),
+            }
+        }
+        Cmd::Drafts(account) => {
+            let rows = OutboxRepository::new(&pool).get_drafts(&account).await.unwrap_or_default();
+            let drafts = rows.into_iter().map(|m| {
+                let to: Vec<String> = serde_json::from_str(&m.envelope_to).unwrap_or_default();
+                DraftView { id: m.id, to: to.join(", "), subject: m.subject.unwrap_or_default(),
+                    body: m.body.unwrap_or_default(), created: m.created_at }
+            }).collect();
+            emit(&ui, &ctx, Ev::Drafts(drafts));
+        }
+        Cmd::DeleteDraft(id) => { let _ = OutboxRepository::new(&pool).delete_draft(id).await; }
+        Cmd::PickFiles => {
+            if let Some(files) = rfd::AsyncFileDialog::new().pick_files().await {
+                let mut out = vec![];
+                let mut total = 0usize;
+                for f in files {
+                    let bytes = tokio::fs::read(f.path()).await.unwrap_or_default();
+                    total += bytes.len();
+                    if total > 25 * 1024 * 1024 { break; }
+                    let name = f.file_name();
+                    out.push(events::OutAttach { mime: mime::mime_for(&name), name, bytes });
+                }
+                emit(&ui, &ctx, Ev::Picked(out));
+            }
+        }
+        Cmd::SaveAtt { hash, name } => {
+            let bytes = match blobs.load(&hash).await {
+                Ok(b) => b, Err(_) => { emit(&ui, &ctx, Ev::SavedAtt(false)); return; }
+            };
+            let safe = mime::safe_filename(&name, &hash);
+            if let Some(f) = rfd::AsyncFileDialog::new().set_file_name(&safe).save_file().await {
+                emit(&ui, &ctx, Ev::SavedAtt(tokio::fs::write(f.path(), &bytes).await.is_ok()));
+            }
+        }
+        Cmd::LoadImages(urls) => {
+            tracing::info!("LoadImages: {} url(s) requested", urls.len());
+            for url in urls.into_iter().take(60) {
+                let ui = ui.clone(); let ctx = ctx.clone();
+                tokio::spawn(async move {
+                    match remote::fetch_image_negotiated(&url).await {
+                        Ok((w, h, rgba)) => {
+                            tracing::info!("image ok {w}x{h} {url}");
+                            emit(&ui, &ctx, Ev::ImageLoaded { url, w, h, rgba });
+                        }
+                        Err(reason) => {
+                            tracing::warn!("image FAILED {url} — {reason}");
+                            emit(&ui, &ctx, Ev::ImageFailed { url, reason });
+                        }
+                    }
+                });
+            }
+        }
+        Cmd::Avatar(domain) => {
+            // Favicons are public brand assets; cache them as plain per-domain
+            // files rather than pulling in a hash function or the blob store.
+            let safe: String = domain.chars()
+                .map(|c| if c.is_ascii_alphanumeric() || c == '.' || c == '-' { c } else { '_' })
+                .collect();
+            let path = avatars.join(format!("{safe}.bin"));
+            let data = match tokio::fs::read(&path).await {
+                Ok(d) if d.len() > 8 => Some(d),
+                _ => {
+                    let d = avatars::fetch(&domain).await;
+                    if let Some(bytes) = &d { let _ = tokio::fs::write(&path, bytes).await; }
+                    d
+                }
+            };
+            match data {
+                Some(d) if d.len() > 8 => {
+                    let w = u32::from_le_bytes([d[0], d[1], d[2], d[3]]);
+                    let h = u32::from_le_bytes([d[4], d[5], d[6], d[7]]);
+                    emit(&ui, &ctx, Ev::AvatarLoaded { domain, w, h, rgba: d[8..].to_vec() });
+                }
+                _ => emit(&ui, &ctx, Ev::AvatarFailed(domain)),
+            }
+        }
+        Cmd::AvatarService(domain) => {
+            let safe: String = domain.chars()
+                .map(|c| if c.is_ascii_alphanumeric() || c == '.' || c == '-' { c } else { '_' })
+                .collect();
+            let path = avatars.join(format!("{safe}.bin"));
+            match avatars::fetch_favicon_service(&domain).await {
+                Some(bytes) if bytes.len() > 8 => {
+                    let _ = tokio::fs::write(&path, &bytes).await;
+                    let w = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+                    let h = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
+                    emit(&ui, &ctx, Ev::AvatarLoaded { domain, w, h, rgba: bytes[8..].to_vec() });
+                }
+                _ => emit(&ui, &ctx, Ev::AvatarFailed(domain)),
+            }
+        }
+        Cmd::AttImage(hash) => {
+            if let Ok(bytes) = blobs.load(&hash).await {
+                if let Ok(img) = image::load_from_memory(&bytes) {
+                    let img = img.thumbnail(560, 560).to_rgba8();
+                    let (w, h) = img.dimensions();
+                    emit(&ui, &ctx, Ev::AttImage { hash, w, h, rgba: img.into_raw() });
+                }
+            }
+        }
+    }
+    let _ = map;
+}
+
+async fn account(pool: &sqlx::SqlitePool, id: &str) -> Option<storage::models::Account> {
+    AccountRepository::new(pool).get_by_id(id).await.ok().flatten()
+}
+
+async fn sync_now(pool: &sqlx::SqlitePool, ui: &std::sync::mpsc::Sender<Ev>, ctx: &egui::Context, acc_id: String, mailbox: String) {
+    if mailbox.starts_with("__") { emit(ui, ctx, Ev::Synced(0)); return; }
+    let Some(acc) = account(pool, &acc_id).await else { emit(ui, ctx, Ev::Error("Account not found".into())); return };
+    let _mr = MessageRepository::new(pool);
+    let _ = MailboxRepository::new(pool).upsert(&acc_id, &mailbox, Some("/"), &[]).await;
+    // The incremental watermark must be the highest UID we hold, not the
+    // newest-by-date thread: a backdated / NULL-date message (or a thread whose
+    // representative is an older UID) made list_threads_cursor return a low UID,
+    // so `start` was wrong and genuinely new mail was never fetched.
+    let local_max: i32 = sqlx::query_scalar(
+        "SELECT COALESCE(MAX(uid), 0) FROM messages WHERE account_id = ? AND mailbox_name = ?")
+        .bind(&acc_id).bind(&mailbox)
+        .fetch_optional(pool).await.unwrap_or(None).unwrap_or(0);
+    let mut lease = match lease(&lanes().bulk, &acc).await {
+        Ok(l) => l, Err(e) => { emit(ui, ctx, Ev::Error(format!("IMAP: {e}"))); return; }
+    };
+    let uid_next = match lease.sess().examine(&mailbox).await {
+        Ok(mb) => mb.uid_next,
+        Err(e) => { lease.mark_broken(); emit(ui, ctx, Ev::Error(format!("SELECT failed: {e}"))); return; }
+    };
+    // Never fetch `1:*` on an empty mailbox: clamp to the newest SYNC_BATCH UIDs.
+    let floor = uid_next.unwrap_or(1).saturating_sub(SYNC_BATCH).max(1);
+    let start = if local_max > 0 { (local_max as u32).saturating_add(1).max(floor) } else { floor };
+    // Only short-circuit when UIDNEXT is actually known; servers that omit it
+    // must still fetch instead of silently returning "0 new".
+    if let Some(un) = uid_next {
+        if start >= un { emit(ui, ctx, Ev::Synced(0)); return; }
+    }
+    tracing::info!("sync {mailbox}: local_max={local_max} start={start} uid_next={uid_next:?}");
+    match tokio::time::timeout(NET_TIMEOUT, email_core::fetch_headers_inner(lease.sess(), start, 0)).await {
+        Ok(Ok(headers)) => {
+            let n = headers.len() as u32;
+            for h in headers { workers::insert_header(pool, &acc_id, &mailbox, &h).await; }
+            emit(ui, ctx, Ev::Synced(n));
+            let boxes = MailboxRepository::new(pool).list_for_account(&acc_id).await.unwrap_or_default();
+            emit(ui, ctx, Ev::Mailboxes { account: acc_id, boxes });
+        }
+        Ok(Err(e)) => { lease.mark_broken(); emit(ui, ctx, Ev::Error(format!("Sync failed: {e}"))); }
+        Err(_) => { lease.mark_broken(); emit(ui, ctx, Ev::Error("Sync timed out. Retry.".into())); }
+    }
+}
+
+async fn backfill(pool: &sqlx::SqlitePool, ui: &std::sync::mpsc::Sender<Ev>, ctx: &egui::Context, acc_id: String, mailbox: String, before_uid: i32, limit: u32) {
+    if mailbox.starts_with("__") { emit(ui, ctx, Ev::Synced(0)); return; }
+    let Some(acc) = account(pool, &acc_id).await else { return };
+    let _ = MailboxRepository::new(pool).upsert(&acc_id, &mailbox, Some("/"), &[]).await;
+    let start = (before_uid as u32).saturating_sub(limit).max(1);
+    let end = (before_uid as u32).saturating_sub(1);
+    if start > end { emit(ui, ctx, Ev::Synced(0)); return; }
+    let mut lease = match lease(&lanes().bulk, &acc).await {
+        Ok(l) => l, Err(e) => { emit(ui, ctx, Ev::Error(format!("IMAP: {e}"))); return; }
+    };
+    match tokio::time::timeout(NET_TIMEOUT, email_core::fetch_headers_inner(lease.sess(), start, end)).await {
+        Ok(Ok(headers)) => {
+            let n = headers.len() as u32;
+            for h in headers { workers::insert_header(pool, &acc_id, &mailbox, &h).await; }
+            emit(ui, ctx, Ev::Synced(n));
+        }
+        Ok(Err(e)) => { lease.mark_broken(); emit(ui, ctx, Ev::Error(format!("Backfill failed: {e}"))); }
+        Err(_) => { lease.mark_broken(); emit(ui, ctx, Ev::Error("Backfill timed out.".into())); }
+    }
+}
+
+/// Streaming half: borrows the session, returns an owned map so no borrow
+/// escapes into the caller's error handling.
+async fn snippets_inner(
+    lease: &mut crate::core::pool::Lease<'_>,
+    mailbox: &str,
+    uids: &[i32],
+) -> Result<HashMap<i32, String>, String> {
+    pool::ensure(lease, mailbox, false).await?;
+    let sess = lease.sess();
+    let list = uids.iter().take(12).map(|u| u.to_string()).collect::<Vec<_>>().join(",");
+    let stream = sess
+        .uid_fetch(&list, "(UID BODY.PEEK[]<0.4000>)")
+        .await
+        .map_err(|e| e.to_string())?;
+    let mut stream = Box::pin(stream);
+    let mut map = HashMap::new();
+    while let Some(Ok(fetch)) = stream.next().await {
+        if let Some(uid) = fetch.uid {
+            if let Some(body) = fetch.body() {
+                if let Some(s) = mime::snippet_from_partial(body) {
+                    map.insert(uid as i32, s);
+                }
+            }
+        }
+    }
+    Ok(map)
+}
+
+async fn snippets(
+    pool: &sqlx::SqlitePool,
+    ui: &std::sync::mpsc::Sender<Ev>,
+    ctx: &egui::Context,
+    acc_id: String,
+    mailbox: String,
+    uids: Vec<i32>,
+) {
+    if uids.is_empty() || mailbox.starts_with("__") { return; }
+    let Some(acc) = account(pool, &acc_id).await else { return };
+    let mut lease = match lease(&lanes().bulk, &acc).await { Ok(l) => l, Err(_) => return };
+
+    // Bind first: the borrowing future is dropped at the end of this statement,
+    // so `lease` is free to be mutated in the error arm below.
+    let res = snippets_inner(&mut lease, &mailbox, &uids).await;
+    let map = match res {
+        Ok(m) => m,
+        Err(_) => { lease.mark_broken(); return; }
+    };
+
+    for (uid, s) in &map {
+        let _ = MessageRepository::new(pool).update_snippet(&acc_id, &mailbox, *uid, s).await;
+    }
+    if !map.is_empty() {
+        emit(ui, ctx, Ev::Snippets { account: acc_id, mailbox, map });
+    }
+}
+
+async fn open_body(pool: &sqlx::SqlitePool, blobs: &BlobStore, ui: &std::sync::mpsc::Sender<Ev>, ctx: &egui::Context, acc_id: String, mailbox: String, uid: i32) {
+    let t_open = std::time::Instant::now();
+    let mr = MessageRepository::new(pool);
+    let row = mr.get_by_uid(&acc_id, &mailbox, uid).await.ok().flatten();
+    if let Some(m) = &row {
+        if m.size > 50 * 1024 * 1024 {
+            emit(ui, ctx, Ev::Body { account: acc_id, mailbox, uid, body: Err("Message larger than 50 MB — skipped.".into()) });
+            return;
+        }
+        if let Some(hash) = &m.blob_hash {
+            if let Ok(bytes) = blobs.load(hash).await {
+                if let Ok(b) = serde_json::from_slice::<BodyView>(&bytes) {
+                    if b.v == BODY_CACHE_VERSION {
+                        emit(ui, ctx, Ev::Body { account: acc_id, mailbox, uid, body: Ok(b) });
+                        return;
+                    }
+                    tracing::info!("body cache v{} stale (want v{}), refetching", b.v, BODY_CACHE_VERSION);
+                }
+            }
+        }
+    }
+    let Some(acc) = account(pool, &acc_id).await else {
+        emit(ui, ctx, Ev::Body { account: acc_id, mailbox, uid, body: Err("Account not found".into()) }); return;
+    };
+    let mut lease = match lease(&lanes().interactive, &acc).await {
+        Ok(l) => l,
+        Err(e) => { emit(ui, ctx, Ev::Body { account: acc_id, mailbox, uid, body: Err(e) }); return; }
+    };
+    tracing::info!("open uid {uid}: lease {}ms", t_open.elapsed().as_millis());
+    let raw = match tokio::time::timeout(
+        BODY_TIMEOUT,
+        imap_ops::fetch_body_peek(&mut lease, &mailbox, uid as u32),
+    ).await {
+        Ok(Ok(r)) => r,
+        Ok(Err(e)) => {
+            lease.mark_broken();
+            emit(ui, ctx, Ev::Body { account: acc_id, mailbox, uid, body: Err(e) });
+            return;
+        }
+        Err(_) => {
+            lease.mark_broken();
+            emit(ui, ctx, Ev::Body { account: acc_id, mailbox, uid,
+                body: Err("Timed out fetching message. Retry.".into()) });
+            return;
+        }
+    };
+    tracing::info!("open uid {uid}: fetch {}ms ({} bytes)", t_open.elapsed().as_millis(), raw.len());
+    match email_core::mime_parser::parse_mime(&raw) {
+        Ok(p) => {
+            let t_parse = std::time::Instant::now();
+            let mut atts = vec![];
+            let mut cid_map = std::collections::HashMap::new();
+            // One pass: hashing every inline image twice was pure waste.
+            for a in &p.attachments {
+                if let Ok(hash) = blobs.save(&a.content).await {
+                    if let Some(cid) = &a.content_id {
+                        cid_map.insert(format!("cid:{}", cid.trim_matches(|c| c=='<'||c=='>')), hash.clone());
+                    }
+                    atts.push(AttView {
+                        name: a.filename.clone().unwrap_or_else(|| "attachment".into()),
+                        mime: a.mime_type.clone(), size: a.size, hash,
+                    });
+                }
+            }
+            let (ht, links, remote) = p.html_body.as_deref().map(mime::html_to_text).unwrap_or_default();
+            let text = mime::tidy_body(&p.text_body.clone().filter(|t| !t.trim().is_empty()).unwrap_or(ht));
+            tracing::info!(
+                html = p.html_body.is_some(), text = p.text_body.is_some(),
+                atts = atts.len(), cid = cid_map.len(),
+                parse_ms = t_parse.elapsed().as_millis(),
+                "parsed body for uid {uid}"
+            );
+            let body = BodyView {
+                html_absent: p.html_body.is_none(),
+                v: BODY_CACHE_VERSION,
+                subject: p.subject.unwrap_or_default(),
+                from: p.from,
+                date: row.as_ref().and_then(|m| m.date.clone()).unwrap_or_default(),
+                text, html: p.html_body.clone(), links, atts, remote_images: remote, cid_map,
+            };
+            // Show the message NOW. Encrypting + writing the cache must not sit on
+            // the critical path between "fetched" and "on screen".
+            emit(ui, ctx, Ev::Body { account: acc_id.clone(), mailbox: mailbox.clone(), uid, body: Ok(body.clone()) });
+            tracing::info!("open uid {uid}: on screen in {}ms", t_open.elapsed().as_millis());
+            let (p2, b2, a2, m2) = (pool.clone(), blobs.clone(), acc_id.clone(), mailbox.clone());
+            tokio::spawn(async move {
+                if let Ok(json) = serde_json::to_vec(&body) {
+                    if let Ok(hash) = b2.save(&json).await {
+                        let _ = MessageRepository::new(&p2).update_blob_hash(&a2, &m2, uid, &hash).await;
+                    }
+                }
+                if let Some(sn) = mime::clean_snippet(body.text.lines().next()) {
+                    let _ = MessageRepository::new(&p2).update_snippet(&a2, &m2, uid, &sn.chars().take(180).collect::<String>()).await;
+                }
+            });
+        }
+        Err(e) => emit(ui, ctx, Ev::Body { account: acc_id, mailbox, uid, body: Err(e.to_string()) }),
+    }
+}
+
+pub async fn apply_action(pool: &sqlx::SqlitePool, ui: &std::sync::mpsc::Sender<Ev>, ctx: &egui::Context, acc_id: &str, mailbox: &str, uid: i32, action: MailAction) {
+    let mr = MessageRepository::new(pool);
+    match action {
+        MailAction::Read | MailAction::Unread | MailAction::Star | MailAction::Unstar => {
+            if let Ok(Some(m)) = mr.get_by_uid(acc_id, mailbox, uid).await {
+                let mut f: Vec<String> = serde_json::from_str(&m.flags).unwrap_or_default();
+                let (flag, add) = match action {
+                    MailAction::Read => ("Seen", true), MailAction::Unread => ("Seen", false),
+                    MailAction::Star => ("Flagged", true), _ => ("Flagged", false),
+                };
+                if add { if !f.iter().any(|x| x == flag) { f.push(flag.into()); } }
+                else { f.retain(|x| x != flag); }
+                let _ = mr.update_flags(acc_id, mailbox, uid, &f).await;
+            }
+        }
+        MailAction::Delete => { let _ = mr.delete_by_uid(acc_id, mailbox, uid).await; }
+        MailAction::Archive => { let _ = mr.move_to_mailbox(acc_id, mailbox, "Archive", uid).await; }
+    }
+    let Some(acc) = account(pool, acc_id).await else { return };
+    let queue = || async {
+        let _ = PendingActionRepository::new(pool).queue_action(acc_id, mailbox, uid, action.as_str(), None).await;
+    };
+    match lease(&lanes().actions, &acc).await {
+        Ok(mut lease) => {
+            let sess = lease.sess();
+            let r = match action {
+                MailAction::Read | MailAction::Unread =>
+                    email_core::set_message_flag(sess, mailbox, uid as u32, "\\Seen", action == MailAction::Read).await,
+                MailAction::Star | MailAction::Unstar =>
+                    email_core::set_message_flag(sess, mailbox, uid as u32, "\\Flagged", action == MailAction::Star).await,
+                MailAction::Delete => email_core::delete_message(sess, mailbox, uid as u32).await,
+                MailAction::Archive => email_core::move_message(sess, mailbox, "Archive", uid as u32).await,
+            };
+            if r.is_err() { lease.mark_broken(); queue().await; emit(ui, ctx, Ev::Info("Offline — action queued".into())); }
+        }
+        Err(_) => { queue().await; emit(ui, ctx, Ev::Info("Offline — action queued".into())); }
+    }
+}

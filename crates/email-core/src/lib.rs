@@ -184,13 +184,42 @@ impl async_imap::Authenticator for Xoauth2Authenticator {
     }
 }
 
+/// Resolve once, then dial with a bounded per-address attempt, IPv4 first.
+/// `TcpStream::connect(hostname)` tries addresses in OS order; a stale IPv6
+/// route blocks for the full kernel TCP timeout (~2 min) before falling back.
+async fn dial(host: &str, port: u16) -> std::io::Result<TcpStream> {
+    let t = std::time::Instant::now();
+    let addrs = resolve(host, port).await?;
+    let mut order: Vec<std::net::SocketAddr> = addrs.iter().filter(|a| a.is_ipv4()).copied().collect();
+    order.extend(addrs.iter().filter(|a| a.is_ipv6()).copied());
+    if order.is_empty() {
+        return Err(std::io::Error::new(std::io::ErrorKind::NotFound, "no addresses for host"));
+    }
+    let mut last = std::io::Error::new(std::io::ErrorKind::TimedOut, "all addresses failed");
+    for a in order {
+        let t2 = std::time::Instant::now();
+        match tokio::time::timeout(std::time::Duration::from_secs(5), TcpStream::connect(a)).await {
+            Ok(Ok(s)) => {
+                // IMAP is many small request/response writes; Nagle adds latency.
+                let _ = s.set_nodelay(true);
+                tracing::info!("imap: tcp {a} {}ms", t2.elapsed().as_millis());
+                return Ok(s);
+            }
+            Ok(Err(e)) => { tracing::warn!("imap: tcp {a} failed: {e}"); last = e; }
+            Err(_) => { tracing::warn!("imap: tcp {a} timed out after 5s"); }
+        }
+    }
+    Err(last)
+}
+
 pub async fn connect_imap(
     host: &str,
     port: u16,
     username: &str,
     password: &str,
 ) -> ImapResult<async_imap::Session<ImapStream>> {
-    let tcp = TcpStream::connect((host, port)).await?;
+    let t = std::time::Instant::now();
+    let tcp = dial(host, port).await?;
     let server_name = ServerName::try_from(host.to_string())
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
 
@@ -202,10 +231,12 @@ pub async fn connect_imap(
 
     let connector = TlsConnector::from(Arc::new(config));
     let tls_stream = connector.connect(server_name, tcp).await?;
+    tracing::info!("imap: tls {}ms", t.elapsed().as_millis());
     let stream = ImapStream { inner: tls_stream };
 
     let client = Client::new(stream);
     let session = client.login(username, password).await.map_err(|(e, _)| e)?;
+    tracing::info!("imap: login {}ms", t.elapsed().as_millis());
     Ok(session)
 }
 
@@ -223,7 +254,7 @@ where
         .await
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))?;
 
-    let tcp = TcpStream::connect((host, port)).await?;
+    let tcp = dial(host, port).await?;
     let server_name = ServerName::try_from(host.to_string())
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
 
@@ -445,6 +476,16 @@ pub async fn fetch_headers(
     end_uid: u32,
 ) -> ImapResult<Vec<MessageHeader>> {
     session.select(mailbox).await?;
+        fetch_headers_inner(session, start_uid, end_uid).await
+}
+
+/// Same as `fetch_headers`, but assumes the mailbox is already open.
+/// Re-SELECTing a selected mailbox forces a full server re-scan.
+pub async fn fetch_headers_inner(
+    session: &mut async_imap::Session<ImapStream>,
+    start_uid: u32,
+    end_uid: u32,
+) -> ImapResult<Vec<MessageHeader>> {
     let range = match (start_uid, end_uid) {
         (0, 0) => "1:*".to_string(),
         (s, 0) => format!("{}:*", s),
@@ -919,4 +960,61 @@ mod tests {
         // Trailing dot cleanup
         assert_eq!(clean_message_id("<abc@def.com.>"), "abc@def.com");
     }
+}
+
+// ---------------------------------------------------------------------------
+// DNS. The system resolver stalled 5.2s on a stale AAA route. Cache answers,
+// bound the system attempt, and fall back to a direct recursive resolver.
+// ---------------------------------------------------------------------------
+static DNS_CACHE: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<String, (std::time::Instant, Vec<std::net::SocketAddr>)>>
+> = std::sync::OnceLock::new();
+
+static RESOLVER: std::sync::OnceLock<hickory_resolver::TokioAsyncResolver> = std::sync::OnceLock::new();
+
+async fn resolve(host: &str, port: u16) -> std::io::Result<Vec<std::net::SocketAddr>> {
+    let key = format!("{host}:{port}");
+    let cache = DNS_CACHE.get_or_init(Default::default);
+    if let Some((at, addrs)) = cache.lock().unwrap().get(&key) {
+        if at.elapsed() < std::time::Duration::from_secs(600) && !addrs.is_empty() {
+            tracing::info!("imap: dns cached ({} addrs)", addrs.len());
+            return Ok(addrs.clone());
+        }
+    }
+    let t = std::time::Instant::now();
+
+    // System first: it honours /etc/hosts and corporate split DNS.
+    let mut addrs: Vec<std::net::SocketAddr> = match tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        tokio::net::lookup_host((host, port)),
+    ).await {
+        Ok(Ok(it)) => it.collect(),
+        _ => Vec::new(),
+    };
+    let mut via = "system";
+
+    if addrs.is_empty() {
+        let r = RESOLVER.get_or_init(|| {
+            hickory_resolver::TokioAsyncResolver::tokio(
+                hickory_resolver::config::ResolverConfig::default(),
+                hickory_resolver::config::ResolverOpts::default(),
+            )
+        });
+        if let Ok(Ok(lookup)) = tokio::time::timeout(
+            std::time::Duration::from_secs(4), r.lookup_ip(host)).await
+        {
+            addrs = lookup.iter().map(|ip| std::net::SocketAddr::new(ip, port)).collect();
+            via = "hickory";
+        }
+    }
+
+    if addrs.is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            format!("DNS failed for {host} (system and fallback both empty)"),
+        ));
+    }
+    tracing::info!("imap: dns {}ms via {via} ({} addrs)", t.elapsed().as_millis(), addrs.len());
+    cache.lock().unwrap().insert(key, (std::time::Instant::now(), addrs.clone()));
+    Ok(addrs)
 }

@@ -5,7 +5,7 @@ members = [
     "crates/carddav",
     "crates/storage",
     "crates/crypto",
-    "crates/tauri-app",
+    "crates/littmaily-app",
 ]
 resolver = "2"
 

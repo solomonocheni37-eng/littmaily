@@ -1,0 +1,111 @@
+//! Data-plane contract. MailCore emits Ev (data) and Juice (feel). No game layer.
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use storage::models::{Account, Mailbox, Message};
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct MailId { pub account: String, pub mailbox: String, pub uid: i32 }
+
+pub enum Juice {
+    MailArrived(Vec<MailId>),
+    Archived { from: egui::Rect },
+    Sent,
+    InboxZero,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct AttView { pub name: String, pub mime: String, pub size: usize, pub hash: String }
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct BodyView {
+    #[serde(default)]
+    pub v: u32,
+    pub subject: String,
+    pub from: String,
+    pub date: String,
+    pub text: String,
+    #[serde(default)]
+    pub html: Option<String>,
+    pub links: Vec<String>,
+    pub atts: Vec<AttView>,
+    pub remote_images: usize,
+    #[serde(default)]
+    pub cid_map: std::collections::HashMap<String, String>,
+    /// True when the message genuinely has no HTML part. Lets us accept
+    /// text-only caches while rejecting pre-renderer caches missing `html`.
+    #[serde(default)]
+    pub html_absent: bool,
+}
+
+#[derive(Clone)]
+pub struct OutAttach { pub name: String, pub mime: String, pub bytes: Vec<u8> }
+
+#[derive(Clone)]
+pub struct DraftView { pub id: i64, pub to: String, pub subject: String, pub body: String, pub created: i64 }
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum MailAction { Read, Unread, Star, Unstar, Archive, Delete }
+
+impl MailAction {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Read => "read", Self::Unread => "unread", Self::Star => "star",
+            Self::Unstar => "unstar", Self::Archive => "archive", Self::Delete => "delete",
+        }
+    }
+    pub fn destructive(self) -> bool { matches!(self, Self::Archive | Self::Delete) }
+}
+
+pub enum Cmd {
+    RefreshAccounts,
+    Mailboxes(String),
+    Page { account: String, mailbox: String, before: Option<i64>, limit: i64, reset: bool },
+    Open { account: String, mailbox: String, uid: i32 },
+    Refetch { account: String, mailbox: String, uid: i32 },
+    Act { account: String, mailbox: String, uid: i32, action: MailAction },
+    Snippets { account: String, mailbox: String, uids: Vec<i32> },
+    Backfill { account: String, mailbox: String, before_uid: i32, limit: u32 },
+    SyncNow { account: String, mailbox: String },
+    Send {
+        account: String, to: Vec<String>, cc: Vec<String>, bcc: Vec<String>,
+        subject: String, body: String, atts: Vec<OutAttach>, draft_id: Option<i64>,
+    },
+    CancelSend(i64),
+    SaveDraft { account: String, to: String, subject: String, body: String, id: Option<i64> },
+    Drafts(String),
+    DeleteDraft(i64),
+    PickFiles,
+    SaveAtt { hash: String, name: String },
+    AttImage(String),
+    Avatar(String),
+    AvatarService(String),
+    LoadImages(Vec<String>),
+}
+
+pub enum Ev {
+    Ready { accounts: Vec<Account> },
+    Accounts(Vec<Account>),
+    Mailboxes { account: String, boxes: Vec<Mailbox> },
+    Page { account: String, mailbox: String, rows: Vec<Message>, reset: bool },
+    Body { account: String, mailbox: String, uid: i32, body: Result<BodyView, String> },
+    Snippets { account: String, mailbox: String, map: HashMap<i32, String> },
+    Acted { account: String, mailbox: String, uid: i32, action: MailAction },
+    NewMail { account: String, mailbox: String, count: usize },
+    SyncStatus { account: String, connected: bool },
+    Synced(u32),
+    SendQueued(i64),
+    Sent(i64),
+    SendFailed { err: String, final_fail: bool },
+    Drafts(Vec<DraftView>),
+    DraftSaved(i64),
+    Picked(Vec<OutAttach>),
+    SavedAtt(bool),
+    AttImage { hash: String, w: u32, h: u32, rgba: Vec<u8> },
+    ImageLoaded { url: String, w: u32, h: u32, rgba: Vec<u8> },
+    ImageFailed { url: String, reason: String },
+    AvatarLoaded { domain: String, w: u32, h: u32, rgba: Vec<u8> },
+    AvatarFailed(String),
+    Fatal(String),
+    Error(String),
+    Info(String),
+}
