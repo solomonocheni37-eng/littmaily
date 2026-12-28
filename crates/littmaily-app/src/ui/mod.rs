@@ -2,7 +2,9 @@
 //! IDENTICAL layouts/shortcuts/features — only motion differs (locked).
 pub mod compose;
 pub mod inbox;
+pub mod overlays;
 pub mod reader;
+pub mod sidebar;
 pub mod status_bar;
 pub mod toasts;
 
