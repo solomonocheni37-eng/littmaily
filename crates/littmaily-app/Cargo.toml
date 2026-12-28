@@ -51,7 +51,6 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 async-imap = { version = "0.9", default-features = false, features = ["runtime-tokio"] }
 futures = "0.3"
-blitz = "0.2.1"
 
 # --- candidates: add when the tier lands (verify egui-version match then) ---
 # egui-phosphor → icons; egui_kittest → snapshot tests; rodio → foley (later)
