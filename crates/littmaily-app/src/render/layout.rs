@@ -4,43 +4,88 @@
 //!
 //! Output is a flat display list of absolute-positioned commands. `paint` culls
 //! to the clip rect, so scrolling a 5000px email only repaints what's visible.
-use super::{Doc, El, Node};
 use super::style::{Align, Display, VAlign};
+use super::{Doc, El, Node};
 use egui::{Color32, FontId, Pos2, Rect};
 use std::cell::RefCell;
 use std::collections::HashMap;
 
 pub enum Cmd {
-    Rect { rect: Rect, fill: Option<Color32>, stroke: Option<(f32, Color32)>, radius: f32 },
-    Text { pos: Pos2, text: String, size: f32, color: Color32, bold: bool },
-    Line { a: Pos2, b: Pos2, w: f32, color: Color32 },
-    Image { rect: Rect, key: String, radius: f32 },
-    Link { rect: Rect, url: String },
+    Rect {
+        rect: Rect,
+        fill: Option<Color32>,
+        stroke: Option<(f32, Color32)>,
+        radius: f32,
+    },
+    Text {
+        pos: Pos2,
+        text: String,
+        size: f32,
+        color: Color32,
+        bold: bool,
+    },
+    Line {
+        a: Pos2,
+        b: Pos2,
+        w: f32,
+        color: Color32,
+    },
+    Image {
+        rect: Rect,
+        key: String,
+        radius: f32,
+    },
+    Link {
+        rect: Rect,
+        url: String,
+    },
 }
 
-pub struct ImageInfo { pub w: f32, pub h: f32 }
+pub struct ImageInfo {
+    pub w: f32,
+    pub h: f32,
+}
 
-pub struct Out { pub cmds: Vec<Cmd>, pub height: f32, pub tables: Vec<String> }
+pub struct Out {
+    pub cmds: Vec<Cmd>,
+    pub height: f32,
+    pub tables: Vec<String>,
+}
 
 #[derive(Clone, Copy, Default)]
-struct W { min: f32, max: f32 }
-
-struct Cell { idx: usize, colspan: usize }
-
-fn is_block(d: Display) -> bool {
-    matches!(d, Display::Block | Display::Table | Display::TableRow | Display::TableCell)
+struct W {
+    min: f32,
+    max: f32,
 }
 
-fn font(size: f32) -> FontId { FontId::proportional(size.max(1.0)) }
+struct Cell {
+    idx: usize,
+    colspan: usize,
+}
+
+fn is_block(d: Display) -> bool {
+    matches!(
+        d,
+        Display::Block | Display::Table | Display::TableRow | Display::TableCell
+    )
+}
+
+fn font(size: f32) -> FontId {
+    FontId::proportional(size.max(1.0))
+}
 
 fn img_key(el: &El) -> String {
     let src = el.attrs.get("src").cloned().unwrap_or_default();
     if let Some(cid) = src.strip_prefix("cid:") {
         format!("cid:{}", cid.trim_matches(|c| c == '<' || c == '>'))
-    } else { src }
+    } else {
+        src
+    }
 }
 
-fn sp(p: Pos2, z: f32) -> Pos2 { egui::pos2(p.x * z, p.y * z) }
+fn sp(p: Pos2, z: f32) -> Pos2 {
+    egui::pos2(p.x * z, p.y * z)
+}
 
 fn shift(c: &mut Cmd, d: egui::Vec2) {
     match c {
@@ -57,19 +102,42 @@ fn shift(c: &mut Cmd, d: egui::Vec2) {
 
 fn scale(c: &mut Cmd, z: f32) {
     match c {
-        Cmd::Rect { rect, stroke, radius, .. } => {
-            *rect = Rect::from_min_size(sp(rect.min, z), egui::vec2(rect.width() * z, rect.height() * z));
-            if let Some((w, _)) = stroke { *w *= z; }
+        Cmd::Rect {
+            rect,
+            stroke,
+            radius,
+            ..
+        } => {
+            *rect = Rect::from_min_size(
+                sp(rect.min, z),
+                egui::vec2(rect.width() * z, rect.height() * z),
+            );
+            if let Some((w, _)) = stroke {
+                *w *= z;
+            }
             *radius *= z;
         }
-        Cmd::Text { pos, size, .. } => { *pos = sp(*pos, z); *size *= z; }
-        Cmd::Line { a, b, w, .. } => { *a = sp(*a, z); *b = sp(*b, z); *w *= z; }
+        Cmd::Text { pos, size, .. } => {
+            *pos = sp(*pos, z);
+            *size *= z;
+        }
+        Cmd::Line { a, b, w, .. } => {
+            *a = sp(*a, z);
+            *b = sp(*b, z);
+            *w *= z;
+        }
         Cmd::Image { rect, radius, .. } => {
-            *rect = Rect::from_min_size(sp(rect.min, z), egui::vec2(rect.width() * z, rect.height() * z));
+            *rect = Rect::from_min_size(
+                sp(rect.min, z),
+                egui::vec2(rect.width() * z, rect.height() * z),
+            );
             *radius *= z;
         }
         Cmd::Link { rect, .. } => {
-            *rect = Rect::from_min_size(sp(rect.min, z), egui::vec2(rect.width() * z, rect.height() * z));
+            *rect = Rect::from_min_size(
+                sp(rect.min, z),
+                egui::vec2(rect.width() * z, rect.height() * z),
+            );
         }
     }
 }
@@ -87,13 +155,21 @@ impl<'a> M<'a> {
     /// Measured at the final device size, reported back in CSS px, so wrapping
     /// decisions match the galley that `paint` will actually rasterise.
     fn tw(&self, s: &str, size_css: f32) -> f32 {
-        if s.is_empty() { return 0.0; }
+        if s.is_empty() {
+            return 0.0;
+        }
         let px = size_css * self.z;
-        self.ctx.fonts(|f| f.layout_no_wrap(s.to_string(), font(px), Color32::BLACK)).size().x / self.z
+        self.ctx
+            .fonts(|f| f.layout_no_wrap(s.to_string(), font(px), Color32::BLACK))
+            .size()
+            .x
+            / self.z
     }
 
     fn longest_word(&self, s: &str, size: f32) -> f32 {
-        s.split_whitespace().map(|w| self.tw(w, size)).fold(0.0, f32::max)
+        s.split_whitespace()
+            .map(|w| self.tw(w, size))
+            .fold(0.0, f32::max)
     }
 
     fn img_size(&self, el: &El, basis: f32) -> (f32, f32) {
@@ -111,7 +187,11 @@ impl<'a> M<'a> {
                 (None, None) => (info.w, info.h),
             };
             // Emulate `img { max-width: 100% }`: never exceed the column.
-            let fit = if natural_w > basis && basis > 0.0 { basis / natural_w } else { 1.0 };
+            let fit = if natural_w > basis && basis > 0.0 {
+                basis / natural_w
+            } else {
+                1.0
+            };
             ((natural_w * fit).max(1.0), (natural_h * fit).max(1.0))
         } else {
             // Not loaded / blocked: reserve plausible space so layout doesn't collapse.
@@ -130,7 +210,9 @@ impl<'a> M<'a> {
 
     fn measure(&self, idx: usize, basis: f32) -> W {
         let key = (idx, (basis * 4.0).max(0.0) as u32);
-        if let Some(w) = self.cache.borrow().get(&key) { return *w; }
+        if let Some(w) = self.cache.borrow().get(&key) {
+            return *w;
+        }
         let w = self.measure_uncached(idx, basis);
         self.cache.borrow_mut().insert(key, w);
         w
@@ -139,25 +221,38 @@ impl<'a> M<'a> {
     fn measure_uncached(&self, idx: usize, basis: f32) -> W {
         let el = self.doc.el(idx);
         let st = &el.style;
-        if st.display == Display::None { return W::default(); }
+        if st.display == Display::None {
+            return W::default();
+        }
         let pad = st.pl + st.pr + 2.0 * st.border_w;
 
         if st.display == Display::Img {
             // Images are shrinkable replaced elements: a small min lets the
             // table size columns from text, then the image fits the result.
             let (_, _) = self.img_size(el, basis);
-            let natural = el.style.width.map(|d| d.resolve(basis))
+            let natural = el
+                .style
+                .width
+                .map(|d| d.resolve(basis))
                 .or_else(|| self.imgs.get(&img_key(el)).map(|i| i.w))
                 .unwrap_or(40.0);
-            return W { min: 16.0, max: natural.min(basis.max(16.0)) };
+            return W {
+                min: 16.0,
+                max: natural.min(basis.max(16.0)),
+            };
         }
-        if st.display == Display::Br { return W::default(); }
+        if st.display == Display::Br {
+            return W::default();
+        }
         if let Some(d) = st.width {
             match d {
                 // A fixed width is a real minimum.
                 super::style::Dim::Px(v) => {
                     let t = v + pad;
-                    return W { min: t.min(basis.max(1.0)), max: t };
+                    return W {
+                        min: t.min(basis.max(1.0)),
+                        max: t,
+                    };
                 }
                 // CSS treats percentage widths as `auto` for intrinsic sizing.
                 // Resolving them here made a nested 100%-width table demand the
@@ -179,7 +274,9 @@ impl<'a> M<'a> {
                 }
                 Node::El(ci) => {
                     let cst = &self.doc.el(*ci).style;
-                    if cst.display == Display::None { continue; }
+                    if cst.display == Display::None {
+                        continue;
+                    }
                     let cw = self.measure(*ci, basis);
                     if is_block(cst.display) {
                         acc.max = acc.max.max(line);
@@ -194,14 +291,19 @@ impl<'a> M<'a> {
             }
         }
         acc.max = acc.max.max(line);
-        W { min: acc.min + pad, max: acc.max + pad }
+        W {
+            min: acc.min + pad,
+            max: acc.max + pad,
+        }
     }
 
     fn gather_rows(&self, idx: usize) -> Vec<Vec<Cell>> {
         let mut rows = Vec::new();
         let mut loose = Vec::new();
         self.walk_rows(idx, &mut rows, &mut loose);
-        if !loose.is_empty() { rows.push(loose); }
+        if !loose.is_empty() {
+            rows.push(loose);
+        }
         rows
     }
 
@@ -213,27 +315,42 @@ impl<'a> M<'a> {
             let child = self.doc.el(*ci);
             match child.tag.as_str() {
                 "tr" => {
-                    let cells: Vec<Cell> = child.children.iter().filter_map(|n| match n {
-                        Node::El(k) => {
-                            let e = self.doc.el(*k);
-                            if e.tag == "td" || e.tag == "th" {
-                                Some(Cell {
-                                    idx: *k,
-                                    colspan: e.attrs.get("colspan")
-                                        .and_then(|v| v.trim().parse::<usize>().ok())
-                                        .unwrap_or(1).clamp(1, 64),
-                                })
-                            } else { None }
-                        }
-                        _ => None,
-                    }).collect();
-                    if !cells.is_empty() { rows.push(cells); }
+                    let cells: Vec<Cell> = child
+                        .children
+                        .iter()
+                        .filter_map(|n| match n {
+                            Node::El(k) => {
+                                let e = self.doc.el(*k);
+                                if e.tag == "td" || e.tag == "th" {
+                                    Some(Cell {
+                                        idx: *k,
+                                        colspan: e
+                                            .attrs
+                                            .get("colspan")
+                                            .and_then(|v| v.trim().parse::<usize>().ok())
+                                            .unwrap_or(1)
+                                            .clamp(1, 64),
+                                    })
+                                } else {
+                                    None
+                                }
+                            }
+                            _ => None,
+                        })
+                        .collect();
+                    if !cells.is_empty() {
+                        rows.push(cells);
+                    }
                 }
                 "thead" | "tbody" | "tfoot" => self.walk_rows(*ci, rows, loose),
                 "td" | "th" => loose.push(Cell {
                     idx: *ci,
-                    colspan: child.attrs.get("colspan")
-                        .and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(1).clamp(1, 64),
+                    colspan: child
+                        .attrs
+                        .get("colspan")
+                        .and_then(|v| v.trim().parse::<usize>().ok())
+                        .unwrap_or(1)
+                        .clamp(1, 64),
                 }),
                 _ => {}
             }
@@ -241,7 +358,11 @@ impl<'a> M<'a> {
     }
 
     fn col_count(&self, rows: &[Vec<Cell>]) -> usize {
-        rows.iter().map(|r| r.iter().map(|c| c.colspan).sum::<usize>()).max().unwrap_or(1).max(1)
+        rows.iter()
+            .map(|r| r.iter().map(|c| c.colspan).sum::<usize>())
+            .max()
+            .unwrap_or(1)
+            .max(1)
     }
 
     fn col_bounds(&self, rows: &[Vec<Cell>], ncols: usize, basis: f32) -> (Vec<f32>, Vec<f32>) {
@@ -250,7 +371,9 @@ impl<'a> M<'a> {
         for row in rows {
             let mut col = 0usize;
             for cell in row {
-                if col >= ncols { break; }
+                if col >= ncols {
+                    break;
+                }
                 let span = cell.colspan.min(ncols - col);
                 let w = self.measure(cell.idx, basis);
                 if span == 1 {
@@ -260,18 +383,24 @@ impl<'a> M<'a> {
                     let have_min: f32 = cmin[col..col + span].iter().sum();
                     if w.min > have_min {
                         let add = (w.min - have_min) / span as f32;
-                        for k in col..col + span { cmin[k] += add; }
+                        for k in col..col + span {
+                            cmin[k] += add;
+                        }
                     }
                     let have_max: f32 = cmax[col..col + span].iter().sum();
                     if w.max > have_max {
                         let add = (w.max - have_max) / span as f32;
-                        for k in col..col + span { cmax[k] += add; }
+                        for k in col..col + span {
+                            cmax[k] += add;
+                        }
                     }
                 }
                 col += span;
             }
         }
-        for i in 0..ncols { cmax[i] = cmax[i].max(cmin[i]); }
+        for i in 0..ncols {
+            cmax[i] = cmax[i].max(cmin[i]);
+        }
         (cmin, cmax)
     }
 
@@ -297,20 +426,37 @@ impl<'a> M<'a> {
             let mut run = Vec::new();
             while i < el.children.len() {
                 match &el.children[i] {
-                    Node::Text(_) => { run.push(i); i += 1; }
+                    Node::Text(_) => {
+                        run.push(i);
+                        i += 1;
+                    }
                     Node::El(ci) => {
                         let d = self.doc.el(*ci).style.display;
-                        if d == Display::None { i += 1; continue; }
-                        if is_block(d) { break; }
-                        run.push(i); i += 1;
+                        if d == Display::None {
+                            i += 1;
+                            continue;
+                        }
+                        if is_block(d) {
+                            break;
+                        }
+                        run.push(i);
+                        i += 1;
                     }
                 }
             }
-            if !run.is_empty() { cy = self.inline_run(el, &run, x, cy, w, out); }
+            if !run.is_empty() {
+                cy = self.inline_run(el, &run, x, cy, w, out);
+            }
             if i < el.children.len() {
                 match &el.children[i] {
-                    Node::El(ci) => { let ci = *ci; cy = self.block(ci, x, cy, w, out); i += 1; }
-                    _ => { i += 1; }
+                    Node::El(ci) => {
+                        let ci = *ci;
+                        cy = self.block(ci, x, cy, w, out);
+                        i += 1;
+                    }
+                    _ => {
+                        i += 1;
+                    }
                 }
             }
         }
@@ -320,16 +466,24 @@ impl<'a> M<'a> {
     fn block(&self, idx: usize, x: f32, y: f32, avail: f32, out: &mut Vec<Cmd>) -> f32 {
         let el = self.doc.el(idx);
         let st = &el.style;
-        if st.display == Display::None { return y; }
+        if st.display == Display::None {
+            return y;
+        }
 
         let bw = st.border_w;
         let declared = st.width.map(|d| d.resolve(avail));
-        let outer = declared.unwrap_or(avail - st.ml - st.mr)
-            .min(avail - st.ml - st.mr).max(8.0);
+        let outer = declared
+            .unwrap_or(avail - st.ml - st.mr)
+            .min(avail - st.ml - st.mr)
+            .max(8.0);
         let free = (avail - st.ml - st.mr - outer).max(0.0);
-        let bx = x + st.ml + match st.box_align {
-            Align::Center => free / 2.0, Align::Right => free, Align::Left => 0.0,
-        };
+        let bx = x
+            + st.ml
+            + match st.box_align {
+                Align::Center => free / 2.0,
+                Align::Right => free,
+                Align::Left => 0.0,
+            };
         let top = y + st.mt;
 
         if st.display == Display::Table {
@@ -340,8 +494,10 @@ impl<'a> M<'a> {
         if el.tag == "hr" {
             let ly = top + 6.0;
             out.push(Cmd::Line {
-                a: Pos2::new(bx, ly), b: Pos2::new(bx + outer, ly),
-                w: bw.max(1.0), color: st.border_color,
+                a: Pos2::new(bx, ly),
+                b: Pos2::new(bx + outer, ly),
+                w: bw.max(1.0),
+                color: st.border_color,
             });
             return ly + 6.0 + st.mb;
         }
@@ -350,20 +506,32 @@ impl<'a> M<'a> {
         if el.tag == "li" {
             let parent = &self.doc.el(el.parent).style;
             let marker = if self.doc.el(el.parent).tag == "ol" {
-                let n = self.doc.el(el.parent).children.iter()
+                let n = self
+                    .doc
+                    .el(el.parent)
+                    .children
+                    .iter()
                     .take_while(|c| !matches!(c, Node::El(k) if *k == idx))
                     .filter(|c| matches!(c, Node::El(k) if self.doc.el(*k).tag == "li"))
-                    .count() + 1;
+                    .count()
+                    + 1;
                 format!("{n}.")
-            } else { "•".to_string() };
+            } else {
+                "•".to_string()
+            };
             out.push(Cmd::Text {
                 pos: Pos2::new(bx - 16.0, top),
-                text: marker, size: parent.font_size, color: st.color, bold: false,
+                text: marker,
+                size: parent.font_size,
+                color: st.color,
+                bold: false,
             });
         }
 
-        let pl = st.pl + bw; let pr = st.pr + bw;
-        let pt = st.pt + bw; let pb = st.pb + bw;
+        let pl = st.pl + bw;
+        let pr = st.pr + bw;
+        let pt = st.pt + bw;
+        let pb = st.pb + bw;
         let inner_x = bx + pl;
         let inner_w = (outer - pl - pr).max(4.0);
         if inner_w < 24.0 {
@@ -375,17 +543,28 @@ impl<'a> M<'a> {
         let need_box = st.bg.is_some() || bw > 0.0;
         let box_idx = out.len();
         if need_box {
-            out.push(Cmd::Rect { rect: Rect::ZERO, fill: st.bg, stroke: None, radius: st.radius });
+            out.push(Cmd::Rect {
+                rect: Rect::ZERO,
+                fill: st.bg,
+                stroke: None,
+                radius: st.radius,
+            });
         }
         let inner_end = self.children(idx, inner_x, top + pt, inner_w, out);
         let content_h = (inner_end - (top + pt)).max(0.0);
         let declared_h = st.height.map(|d| d.resolve(avail));
-        let box_h = declared_h.unwrap_or(content_h + pt + pb).max(content_h + pt + pb);
+        let box_h = declared_h
+            .unwrap_or(content_h + pt + pb)
+            .max(content_h + pt + pb);
         if need_box {
             out[box_idx] = Cmd::Rect {
                 rect: Rect::from_min_size(Pos2::new(bx, top), egui::vec2(outer, box_h.max(1.0))),
                 fill: st.bg,
-                stroke: if bw > 0.0 { Some((bw, st.border_color)) } else { None },
+                stroke: if bw > 0.0 {
+                    Some((bw, st.border_color))
+                } else {
+                    None
+                },
                 radius: st.radius,
             };
         }
@@ -394,45 +573,88 @@ impl<'a> M<'a> {
         if let Some(url) = st.background_image.as_ref() {
             if self.imgs.contains_key(url) {
                 let at = if need_box { box_idx + 1 } else { box_idx };
-                out.insert(at, Cmd::Image {
-                    rect: Rect::from_min_size(Pos2::new(bx, top), egui::vec2(outer, box_h.max(1.0))),
-                    key: url.clone(), radius: 0.0,
-                });
+                out.insert(
+                    at,
+                    Cmd::Image {
+                        rect: Rect::from_min_size(
+                            Pos2::new(bx, top),
+                            egui::vec2(outer, box_h.max(1.0)),
+                        ),
+                        key: url.clone(),
+                        radius: 0.0,
+                    },
+                );
             }
         }
         top + box_h + st.mb
     }
 
-    fn inline_run(&self, parent: &El, run: &[usize], x: f32, y: f32, w: f32, out: &mut Vec<Cmd>) -> f32 {
+    fn inline_run(
+        &self,
+        parent: &El,
+        run: &[usize],
+        x: f32,
+        y: f32,
+        w: f32,
+        out: &mut Vec<Cmd>,
+    ) -> f32 {
         #[derive(Clone)]
         struct Item {
-            text: String, size: f32, lh: f32, color: Color32, bold: bool,
-            underline: bool, strike: bool, link: Option<String>,
-            img: Option<(String, f32, f32)>, w: f32, br: bool,
+            text: String,
+            size: f32,
+            lh: f32,
+            color: Color32,
+            bold: bool,
+            underline: bool,
+            strike: bool,
+            link: Option<String>,
+            img: Option<(String, f32, f32)>,
+            w: f32,
+            br: bool,
         }
         let mut items: Vec<Item> = Vec::new();
 
         fn collect(m: &M, idx: usize, link: &Option<String>, basis: f32, items: &mut Vec<Item>) {
             let el = m.doc.el(idx);
             let st = &el.style;
-            if st.display == Display::None { return; }
+            if st.display == Display::None {
+                return;
+            }
             let link = if el.tag == "a" {
                 el.attrs.get("href").cloned().or_else(|| link.clone())
-            } else { link.clone() };
+            } else {
+                link.clone()
+            };
             if st.display == Display::Br {
                 items.push(Item {
-                    text: String::new(), size: st.font_size, lh: st.line_height, color: st.color,
-                    bold: st.bold, underline: false, strike: false, link: link.clone(),
-                    img: None, w: 0.0, br: true,
+                    text: String::new(),
+                    size: st.font_size,
+                    lh: st.line_height,
+                    color: st.color,
+                    bold: st.bold,
+                    underline: false,
+                    strike: false,
+                    link: link.clone(),
+                    img: None,
+                    w: 0.0,
+                    br: true,
                 });
                 return;
             }
             if st.display == Display::Img {
                 let (iw, ih) = m.img_size(el, basis);
                 items.push(Item {
-                    text: String::new(), size: st.font_size, lh: st.line_height, color: st.color,
-                    bold: st.bold, underline: false, strike: false, link: link.clone(),
-                    img: Some((img_key(el), iw, ih)), w: iw, br: false,
+                    text: String::new(),
+                    size: st.font_size,
+                    lh: st.line_height,
+                    color: st.color,
+                    bold: st.bold,
+                    underline: false,
+                    strike: false,
+                    link: link.clone(),
+                    img: Some((img_key(el), iw, ih)),
+                    w: iw,
+                    br: false,
                 });
                 return;
             }
@@ -440,12 +662,21 @@ impl<'a> M<'a> {
                 match c {
                     Node::Text(t) => {
                         for word in t.split_inclusive(' ') {
-                            if word.is_empty() { continue; }
+                            if word.is_empty() {
+                                continue;
+                            }
                             items.push(Item {
-                                text: word.to_string(), size: st.font_size, lh: st.line_height,
-                                color: st.color, bold: st.bold, underline: st.underline,
-                                strike: st.strike, link: link.clone(), img: None,
-                                w: m.tw(word, st.font_size), br: false,
+                                text: word.to_string(),
+                                size: st.font_size,
+                                lh: st.line_height,
+                                color: st.color,
+                                bold: st.bold,
+                                underline: st.underline,
+                                strike: st.strike,
+                                link: link.clone(),
+                                img: None,
+                                w: m.tw(word, st.font_size),
+                                br: false,
                             });
                         }
                     }
@@ -459,12 +690,21 @@ impl<'a> M<'a> {
                 Node::Text(t) => {
                     let st = &parent.style;
                     for word in t.split_inclusive(' ') {
-                        if word.is_empty() { continue; }
+                        if word.is_empty() {
+                            continue;
+                        }
                         items.push(Item {
-                            text: word.to_string(), size: st.font_size, lh: st.line_height,
-                            color: st.color, bold: st.bold, underline: st.underline,
-                            strike: st.strike, link: None, img: None,
-                            w: self.tw(word, st.font_size), br: false,
+                            text: word.to_string(),
+                            size: st.font_size,
+                            lh: st.line_height,
+                            color: st.color,
+                            bold: st.bold,
+                            underline: st.underline,
+                            strike: st.strike,
+                            link: None,
+                            img: None,
+                            w: self.tw(word, st.font_size),
+                            br: false,
                         });
                     }
                 }
@@ -473,8 +713,12 @@ impl<'a> M<'a> {
         }
 
         // Browsers collapse whitespace-only runs between blocks to nothing.
-        let has_visual = items.iter().any(|it| it.img.is_some() || it.br || !it.text.trim().is_empty());
-        if !has_visual { return y; }
+        let has_visual = items
+            .iter()
+            .any(|it| it.img.is_some() || it.br || !it.text.trim().is_empty());
+        if !has_visual {
+            return y;
+        }
 
         // Break tokens wider than the line — a 300-char URL has no space to
         // wrap at, so without this it overflows the paper horizontally.
@@ -489,7 +733,8 @@ impl<'a> M<'a> {
             if it.img.is_none() && !it.br && it.w > w && nch > 1.0 && !can_break {
                 self.tables.borrow_mut().push(format!(
                     "OVERFLOW-TOKEN line_w={w:.1} natural={:.1} text=\"{}\"",
-                    it.w, it.text.chars().take(40).collect::<String>()
+                    it.w,
+                    it.text.chars().take(40).collect::<String>()
                 ));
             }
             if it.img.is_none() && !it.br && it.w > w && nch > 1.0 && can_break {
@@ -522,10 +767,16 @@ impl<'a> M<'a> {
         let mut lines: Vec<Vec<Item>> = vec![Vec::new()];
         let mut lw = 0.0f32;
         for it in items {
-            if it.br { lines.push(Vec::new()); lw = 0.0; continue; }
+            if it.br {
+                lines.push(Vec::new());
+                lw = 0.0;
+                continue;
+            }
             let is_space = it.img.is_none() && !it.br && it.text.trim().is_empty();
             // Whitespace never needs to render at either line edge.
-            if is_space && (lw == 0.0 || lw + it.w > w) { continue; }
+            if is_space && (lw == 0.0 || lw + it.w > w) {
+                continue;
+            }
             // Images have empty text; the old guard excluded them from wrapping,
             // so a row of icons marched straight past the line width.
             if !parent.style.pre && lw + it.w > w && lw > 0.0 && !is_space {
@@ -546,7 +797,10 @@ impl<'a> M<'a> {
             let lh_mul = line.iter().map(|i| i.lh).fold(1.0f32, f32::max);
             // A line's box must be tall enough for its tallest image, or the
             // image overflows upward and the following lines print over it.
-            let max_img = line.iter().filter_map(|i| i.img.as_ref().map(|(_, _, h)| *h)).fold(0.0f32, f32::max);
+            let max_img = line
+                .iter()
+                .filter_map(|i| i.img.as_ref().map(|(_, _, h)| *h))
+                .fold(0.0f32, f32::max);
             let lh = (max_size * lh_mul).max(max_size).max(max_img);
             let total: f32 = line.iter().map(|i| i.w).sum();
             let mut cx = match parent.style.align {
@@ -560,33 +814,49 @@ impl<'a> M<'a> {
                         Pos2::new(cx, cy + (lh - ih).max(0.0) / 2.0),
                         egui::vec2(iw, ih),
                     );
-                    out.push(Cmd::Image { rect: r, key, radius: 2.0 });
-                    if let Some(url) = it.link { out.push(Cmd::Link { rect: r, url }); }
+                    out.push(Cmd::Image {
+                        rect: r,
+                        key,
+                        radius: 2.0,
+                    });
+                    if let Some(url) = it.link {
+                        out.push(Cmd::Link { rect: r, url });
+                    }
                     cx += iw;
                     continue;
                 }
                 let ty = cy + (lh - it.size).max(0.0) / 2.0;
                 out.push(Cmd::Text {
-                    pos: Pos2::new(cx, ty), text: it.text.clone(),
-                    size: it.size, color: it.color, bold: it.bold,
+                    pos: Pos2::new(cx, ty),
+                    text: it.text.clone(),
+                    size: it.size,
+                    color: it.color,
+                    bold: it.bold,
                 });
                 if it.underline {
                     let uy = ty + it.size * 1.08;
                     out.push(Cmd::Line {
-                        a: Pos2::new(cx, uy), b: Pos2::new(cx + it.w, uy),
-                        w: 0.8, color: it.color,
+                        a: Pos2::new(cx, uy),
+                        b: Pos2::new(cx + it.w, uy),
+                        w: 0.8,
+                        color: it.color,
                     });
                 }
                 if it.strike {
                     let sy = ty + it.size * 0.55;
                     out.push(Cmd::Line {
-                        a: Pos2::new(cx, sy), b: Pos2::new(cx + it.w, sy),
-                        w: 0.8, color: it.color,
+                        a: Pos2::new(cx, sy),
+                        b: Pos2::new(cx + it.w, sy),
+                        w: 0.8,
+                        color: it.color,
                     });
                 }
                 if let Some(url) = it.link {
                     out.push(Cmd::Link {
-                        rect: Rect::from_min_size(Pos2::new(cx, ty), egui::vec2(it.w, it.size * 1.2)),
+                        rect: Rect::from_min_size(
+                            Pos2::new(cx, ty),
+                            egui::vec2(it.w, it.size * 1.2),
+                        ),
                         url,
                     });
                 }
@@ -600,7 +870,9 @@ impl<'a> M<'a> {
     fn table(&self, idx: usize, x: f32, y: f32, outer: f32, out: &mut Vec<Cmd>) -> f32 {
         let st = &self.doc.el(idx).style;
         let rows = self.gather_rows(idx);
-        if rows.is_empty() { return 0.0; }
+        if rows.is_empty() {
+            return 0.0;
+        }
         let n = self.col_count(&rows);
         let sp = st.cellspacing;
         let bw = st.border_w;
@@ -614,27 +886,45 @@ impl<'a> M<'a> {
 
         let mut col_x = vec![0.0f32; n + 1];
         let mut acc = x + bw + sp;
-        for i in 0..n { col_x[i] = acc; acc += cols[i] + sp; }
+        for i in 0..n {
+            col_x[i] = acc;
+            acc += cols[i] + sp;
+        }
         col_x[n] = acc;
 
         let need_box = st.bg.is_some() || bw > 0.0;
         let box_idx = out.len();
         if need_box {
-            out.push(Cmd::Rect { rect: Rect::ZERO, fill: st.bg, stroke: None, radius: st.radius });
+            out.push(Cmd::Rect {
+                rect: Rect::ZERO,
+                fill: st.bg,
+                stroke: None,
+                radius: st.radius,
+            });
         }
 
         let mut cy = y + bw + sp;
         for row in &rows {
             struct Placed {
-                cx: f32, cw: f32, cmds: Vec<Cmd>,
-                pad_l: f32, pad_t: f32, content_h: f32, cell_h: f32,
-                bg: Option<Color32>, bwid: f32, bcol: Color32, valign: VAlign,
+                cx: f32,
+                cw: f32,
+                cmds: Vec<Cmd>,
+                pad_l: f32,
+                pad_t: f32,
+                content_h: f32,
+                cell_h: f32,
+                bg: Option<Color32>,
+                bwid: f32,
+                bcol: Color32,
+                valign: VAlign,
             }
             let mut placed: Vec<Placed> = Vec::new();
             let mut row_h = 0.0f32;
             let mut col = 0usize;
             for cell in row {
-                if col >= n { break; }
+                if col >= n {
+                    break;
+                }
                 let span = cell.colspan.min(n - col);
                 let cw = cols[col..col + span].iter().sum::<f32>() + sp * (span - 1) as f32;
                 let cst = &self.doc.el(cell.idx).style;
@@ -653,8 +943,17 @@ impl<'a> M<'a> {
                     .max(content_h + pad_t + pad_b + 2.0 * cbw);
                 row_h = row_h.max(cell_h);
                 placed.push(Placed {
-                    cx: col_x[col], cw, cmds, pad_l, pad_t, content_h, cell_h,
-                    bg: cst.bg, bwid: cbw, bcol: cst.border_color, valign: cst.valign,
+                    cx: col_x[col],
+                    cw,
+                    cmds,
+                    pad_l,
+                    pad_t,
+                    content_h,
+                    cell_h,
+                    bg: cst.bg,
+                    bwid: cbw,
+                    bcol: cst.border_color,
+                    valign: cst.valign,
                 });
                 col += span;
             }
@@ -663,8 +962,13 @@ impl<'a> M<'a> {
                 let r = Rect::from_min_size(Pos2::new(p.cx, cy), egui::vec2(p.cw, row_h));
                 if p.bg.is_some() || p.bwid > 0.0 {
                     out.push(Cmd::Rect {
-                        rect: r, fill: p.bg,
-                        stroke: if p.bwid > 0.0 { Some((p.bwid, p.bcol)) } else { None },
+                        rect: r,
+                        fill: p.bg,
+                        stroke: if p.bwid > 0.0 {
+                            Some((p.bwid, p.bcol))
+                        } else {
+                            None
+                        },
                         radius: 0.0,
                     });
                 }
@@ -688,7 +992,11 @@ impl<'a> M<'a> {
             out[box_idx] = Cmd::Rect {
                 rect: Rect::from_min_size(Pos2::new(x, y), egui::vec2(outer, total.max(1.0))),
                 fill: st.bg,
-                stroke: if bw > 0.0 { Some((bw, st.border_color)) } else { None },
+                stroke: if bw > 0.0 {
+                    Some((bw, st.border_color))
+                } else {
+                    None
+                },
                 radius: st.radius,
             };
         }
@@ -700,11 +1008,15 @@ impl<'a> M<'a> {
 /// distribute any surplus. Image-only columns get real width instead of zero.
 fn distribute(min: &[f32], max: &[f32], avail: f32) -> Vec<f32> {
     let n = min.len();
-    if n == 0 { return vec![]; }
+    if n == 0 {
+        return vec![];
+    }
     let sum_min: f32 = min.iter().sum();
     let sum_max: f32 = max.iter().sum();
     if avail <= sum_min {
-        if sum_min <= 0.0 { return vec![avail / n as f32; n]; }
+        if sum_min <= 0.0 {
+            return vec![avail / n as f32; n];
+        }
         // Reserve a readable floor per column FIRST, then share what's left
         // proportionally. Guarantees sum == avail (no horizontal overflow)
         // while keeping every column legible.
@@ -714,17 +1026,29 @@ fn distribute(min: &[f32], max: &[f32], avail: f32) -> Vec<f32> {
             let k = avail / sum_floor;
             return floors.iter().map(|f| f * k).collect();
         }
-        let gaps: Vec<f32> = min.iter().zip(&floors).map(|(m, f)| (m - f).max(0.0)).collect();
+        let gaps: Vec<f32> = min
+            .iter()
+            .zip(&floors)
+            .map(|(m, f)| (m - f).max(0.0))
+            .collect();
         let gap_sum: f32 = gaps.iter().sum();
         let left = avail - sum_floor;
         if gap_sum <= 0.0 {
             let e = left / n as f32;
             return floors.iter().map(|f| f + e).collect();
         }
-        return floors.iter().zip(&gaps).map(|(f, g)| f + left * (g / gap_sum)).collect();
+        return floors
+            .iter()
+            .zip(&gaps)
+            .map(|(f, g)| f + left * (g / gap_sum))
+            .collect();
     }
     if avail >= sum_max {
-        let base: Vec<f32> = if sum_max > 0.0 { max.to_vec() } else { vec![1.0; n] };
+        let base: Vec<f32> = if sum_max > 0.0 {
+            max.to_vec()
+        } else {
+            vec![1.0; n]
+        };
         let tot: f32 = base.iter().sum();
         let extra = avail - sum_max;
         return base.iter().map(|b| b + extra * (b / tot)).collect();
@@ -736,7 +1060,10 @@ fn distribute(min: &[f32], max: &[f32], avail: f32) -> Vec<f32> {
         let e = need / n as f32;
         return min.iter().map(|m| m + e).collect();
     }
-    min.iter().zip(&gaps).map(|(m, g)| m + need * (g / gap_sum)).collect()
+    min.iter()
+        .zip(&gaps)
+        .map(|(m, g)| m + need * (g / gap_sum))
+        .collect()
 }
 
 pub fn layout(
@@ -748,7 +1075,14 @@ pub fn layout(
 ) -> Out {
     let z = zoom.clamp(0.4, 3.0);
     let css_w = (width / z).max(160.0);
-    let m = M { doc, ctx, imgs: images, z, cache: RefCell::new(HashMap::new()), tables: RefCell::new(Vec::new()) };
+    let m = M {
+        doc,
+        ctx,
+        imgs: images,
+        z,
+        cache: RefCell::new(HashMap::new()),
+        tables: RefCell::new(Vec::new()),
+    };
     let pad = 16.0;
     let mut cmds = Vec::new();
     m.tables.borrow_mut().push(format!(
@@ -758,12 +1092,23 @@ pub fn layout(
     let end = m.block(doc.root, pad, pad, css_w - 2.0 * pad, &mut cmds);
     let total = end + pad;
     // Email HTML assumes a white canvas.
-    cmds.insert(0, Cmd::Rect {
-        rect: Rect::from_min_size(Pos2::ZERO, egui::vec2(css_w, total)),
-        fill: Some(Color32::WHITE), stroke: None, radius: 0.0,
-    });
-    for c in &mut cmds { scale(c, z); }
-    Out { cmds, height: total * z, tables: m.tables.into_inner() }
+    cmds.insert(
+        0,
+        Cmd::Rect {
+            rect: Rect::from_min_size(Pos2::ZERO, egui::vec2(css_w, total)),
+            fill: Some(Color32::WHITE),
+            stroke: None,
+            radius: 0.0,
+        },
+    );
+    for c in &mut cmds {
+        scale(c, z);
+    }
+    Out {
+        cmds,
+        height: total * z,
+        tables: m.tables.into_inner(),
+    }
 }
 
 pub fn paint(
@@ -776,17 +1121,39 @@ pub fn paint(
     let off = origin.to_vec2();
     for cmd in &out.cmds {
         match cmd {
-            Cmd::Rect { rect, fill, stroke, radius } => {
+            Cmd::Rect {
+                rect,
+                fill,
+                stroke,
+                radius,
+            } => {
                 let r = rect.translate(off);
-                if !r.intersects(clip) { continue; }
-                if let Some(f) = fill { painter.rect_filled(r, *radius, *f); }
+                if !r.intersects(clip) {
+                    continue;
+                }
+                if let Some(f) = fill {
+                    painter.rect_filled(r, *radius, *f);
+                }
                 if let Some((w, c)) = stroke {
-                    painter.rect_stroke(r, *radius, egui::Stroke::new(*w, *c), egui::StrokeKind::Inside);
+                    painter.rect_stroke(
+                        r,
+                        *radius,
+                        egui::Stroke::new(*w, *c),
+                        egui::StrokeKind::Inside,
+                    );
                 }
             }
-            Cmd::Text { pos, text, size, color, bold } => {
+            Cmd::Text {
+                pos,
+                text,
+                size,
+                color,
+                bold,
+            } => {
                 let p = *pos + off;
-                if p.y + *size < clip.top() || p.y > clip.bottom() { continue; }
+                if p.y + *size < clip.top() || p.y > clip.bottom() {
+                    continue;
+                }
                 let g = painter.layout_no_wrap(text.clone(), font(*size), *color);
                 // Faux bold: egui has no bold face loaded; a sub-pixel second
                 // pass reads as weight without a second font file.
@@ -797,15 +1164,29 @@ pub fn paint(
                 painter.galley(p, g, *color);
             }
             Cmd::Line { a, b, w, color } => {
-                let a = *a + off; let b = *b + off;
-                if a.y < clip.top() || a.y > clip.bottom() { continue; }
+                let a = *a + off;
+                let b = *b + off;
+                if a.y < clip.top() || a.y > clip.bottom() {
+                    continue;
+                }
                 painter.line_segment([a, b], egui::Stroke::new(*w, *color));
             }
-            Cmd::Image { rect, key, radius: _ } => {
+            Cmd::Image {
+                rect,
+                key,
+                radius: _,
+            } => {
                 let r = rect.translate(off);
-                if !r.intersects(clip) { continue; }
+                if !r.intersects(clip) {
+                    continue;
+                }
                 if let Some(tex) = images.get(key) {
-                    painter.image(tex.id(), r, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
+                    painter.image(
+                        tex.id(),
+                        r,
+                        Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                        Color32::WHITE,
+                    );
                 } else {
                     // A blocked image must not interrupt reading with a gray slab.
                     // Dashed hairline + centre dot: present, quiet, palette-neutral.
@@ -815,15 +1196,27 @@ pub fn paint(
                     let mut x = r.left();
                     while x < r.right() {
                         let x2 = (x + dash).min(r.right());
-                        painter.line_segment([egui::pos2(x, r.top()), egui::pos2(x2, r.top())], stroke);
-                        painter.line_segment([egui::pos2(x, r.bottom()), egui::pos2(x2, r.bottom())], stroke);
+                        painter.line_segment(
+                            [egui::pos2(x, r.top()), egui::pos2(x2, r.top())],
+                            stroke,
+                        );
+                        painter.line_segment(
+                            [egui::pos2(x, r.bottom()), egui::pos2(x2, r.bottom())],
+                            stroke,
+                        );
                         x += dash * 2.0;
                     }
                     let mut y = r.top();
                     while y < r.bottom() {
                         let y2 = (y + dash).min(r.bottom());
-                        painter.line_segment([egui::pos2(r.left(), y), egui::pos2(r.left(), y2)], stroke);
-                        painter.line_segment([egui::pos2(r.right(), y), egui::pos2(r.right(), y2)], stroke);
+                        painter.line_segment(
+                            [egui::pos2(r.left(), y), egui::pos2(r.left(), y2)],
+                            stroke,
+                        );
+                        painter.line_segment(
+                            [egui::pos2(r.right(), y), egui::pos2(r.right(), y2)],
+                            stroke,
+                        );
                         y += dash * 2.0;
                     }
                     if r.width() > 28.0 && r.height() > 14.0 {
@@ -839,7 +1232,9 @@ pub fn paint(
 pub fn link_at(out: &Out, origin: Pos2, p: Pos2) -> Option<String> {
     for cmd in out.cmds.iter().rev() {
         if let Cmd::Link { rect, url } = cmd {
-            if rect.translate(origin.to_vec2()).contains(p) { return Some(url.clone()); }
+            if rect.translate(origin.to_vec2()).contains(p) {
+                return Some(url.clone());
+            }
         }
     }
     None
@@ -863,10 +1258,14 @@ mod tests {
     }
 
     fn texts(o: &Out) -> String {
-        o.cmds.iter().filter_map(|c| match c {
-            Cmd::Text { text, .. } => Some(text.as_str()),
-            _ => None,
-        }).collect::<Vec<_>>().join("")
+        o.cmds
+            .iter()
+            .filter_map(|c| match c {
+                Cmd::Text { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("")
     }
 
     #[test]
@@ -880,11 +1279,18 @@ mod tests {
             out = Some(layout(&doc, c, &imgs, 1.0, 600.0));
         });
         let o = out.expect("layout");
-        let (w, h) = o.cmds.iter().find_map(|c| match c {
-            Cmd::Image { rect, .. } => Some((rect.width(), rect.height())),
-            _ => None,
-        }).expect("image command");
-        assert!((w - 24.0).abs() < 1.0 && (h - 24.0).abs() < 1.0, "stretched to {w}x{h}");
+        let (w, h) = o
+            .cmds
+            .iter()
+            .find_map(|c| match c {
+                Cmd::Image { rect, .. } => Some((rect.width(), rect.height())),
+                _ => None,
+            })
+            .expect("image command");
+        assert!(
+            (w - 24.0).abs() < 1.0 && (h - 24.0).abs() < 1.0,
+            "stretched to {w}x{h}"
+        );
     }
 
     #[test]
@@ -894,18 +1300,28 @@ mod tests {
              <td width=\"600\">bbbb</td></tr></table>",
             400.0,
         );
-        let right = o.cmds.iter().map(|c| match c {
-            Cmd::Rect { rect, .. } => rect.right(),
-            Cmd::Image { rect, .. } => rect.right(),
-            _ => 0.0,
-        }).fold(0.0f32, f32::max);
+        let right = o
+            .cmds
+            .iter()
+            .map(|c| match c {
+                Cmd::Rect { rect, .. } => rect.right(),
+                Cmd::Image { rect, .. } => rect.right(),
+                _ => 0.0,
+            })
+            .fold(0.0f32, f32::max);
         assert!(right <= 401.0, "content overflowed to {right}");
     }
 
     #[test]
     fn white_paper_is_first_command() {
         let o = lay("<p>Hi</p>", 600.0);
-        assert!(matches!(o.cmds.first(), Some(Cmd::Rect { fill: Some(Color32::WHITE), .. })));
+        assert!(matches!(
+            o.cmds.first(),
+            Some(Cmd::Rect {
+                fill: Some(Color32::WHITE),
+                ..
+            })
+        ));
     }
 
     #[test]
@@ -915,12 +1331,19 @@ mod tests {
             "<table width=\"600\"><tr><td><img src=\"a\"></td><td><img src=\"b\"></td></tr></table>",
             600.0,
         );
-        let widths: Vec<f32> = o.cmds.iter().filter_map(|c| match c {
-            Cmd::Image { rect, .. } => Some(rect.width()),
-            _ => None,
-        }).collect();
+        let widths: Vec<f32> = o
+            .cmds
+            .iter()
+            .filter_map(|c| match c {
+                Cmd::Image { rect, .. } => Some(rect.width()),
+                _ => None,
+            })
+            .collect();
         assert_eq!(widths.len(), 2);
-        assert!(widths.iter().all(|w| *w > 20.0), "columns collapsed: {widths:?}");
+        assert!(
+            widths.iter().all(|w| *w > 20.0),
+            "columns collapsed: {widths:?}"
+        );
     }
 
     #[test]
@@ -943,16 +1366,30 @@ mod tests {
             400.0,
         );
         let t = texts(&o);
-        assert!(t.contains("WIDE") && t.contains('L') && t.contains('R'), "{t}");
+        assert!(
+            t.contains("WIDE") && t.contains('L') && t.contains('R'),
+            "{t}"
+        );
     }
 
     #[test]
     fn percentage_width_fills_container() {
-        let o = lay("<table width=\"100%\" bgcolor=\"#ff0000\"><tr><td>x</td></tr></table>", 500.0);
-        let widest = o.cmds.iter().filter_map(|c| match c {
-            Cmd::Rect { rect, fill: Some(f), .. } if *f == Color32::from_rgb(255, 0, 0) => Some(rect.width()),
-            _ => None,
-        }).fold(0.0f32, f32::max);
+        let o = lay(
+            "<table width=\"100%\" bgcolor=\"#ff0000\"><tr><td>x</td></tr></table>",
+            500.0,
+        );
+        let widest = o
+            .cmds
+            .iter()
+            .filter_map(|c| match c {
+                Cmd::Rect {
+                    rect,
+                    fill: Some(f),
+                    ..
+                } if *f == Color32::from_rgb(255, 0, 0) => Some(rect.width()),
+                _ => None,
+            })
+            .fold(0.0f32, f32::max);
         assert!(widest > 400.0, "table did not expand: {widest}");
     }
 
@@ -960,6 +1397,11 @@ mod tests {
     fn whitespace_between_blocks_adds_no_phantom_lines() {
         let tight = lay("<div>a</div><div>b</div>", 400.0);
         let loose = lay("<div>a</div>\n   \n<div>b</div>", 400.0);
-        assert!((tight.height - loose.height).abs() < 2.0, "{} vs {}", tight.height, loose.height);
+        assert!(
+            (tight.height - loose.height).abs() < 2.0,
+            "{} vs {}",
+            tight.height,
+            loose.height
+        );
     }
 }

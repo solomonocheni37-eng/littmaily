@@ -44,9 +44,17 @@ impl RepaintGovernor {
         }
     }
 
-    pub fn at(&mut self, when: Instant) { self.deadlines.push(when); }
-    pub fn in_(&mut self, d: Duration) { self.at(Instant::now() + d); }
-    pub fn maybe(&mut self, when: Option<Instant>) { if let Some(w) = when { self.at(w); } }
+    pub fn at(&mut self, when: Instant) {
+        self.deadlines.push(when);
+    }
+    pub fn in_(&mut self, d: Duration) {
+        self.at(Instant::now() + d);
+    }
+    pub fn maybe(&mut self, when: Option<Instant>) {
+        if let Some(w) = when {
+            self.at(w);
+        }
+    }
 
     pub fn finish(
         &mut self,
@@ -61,7 +69,11 @@ impl RepaintGovernor {
 
         if mode == RunMode::Lively && focused {
             if let Some(cadence) = policy.cadence {
-                let step = if interacting { timing::INTERACTING } else { cadence };
+                let step = if interacting {
+                    timing::INTERACTING
+                } else {
+                    cadence
+                };
                 let ambient = now + step;
                 next = Some(next.map_or(ambient, |n| n.min(ambient)));
             }
@@ -81,7 +93,10 @@ impl RepaintGovernor {
 
     pub fn debug_line(&self, mode: RunMode, fx: usize) -> String {
         let (rate, next) = match self.last_request {
-            Some(d) => (format!("{:.0} f/min", self.frames_per_min), format!("{}ms", d.as_millis())),
+            Some(d) => (
+                format!("{:.0} f/min", self.frames_per_min),
+                format!("{}ms", d.as_millis()),
+            ),
             None => ("idle".to_string(), "sleep".to_string()),
         };
         format!("{:?} · fx {fx} · {rate} · next {next}", mode)

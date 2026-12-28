@@ -19,11 +19,22 @@ pub mod timing {
 }
 
 #[derive(Clone, Copy, PartialEq)]
-pub enum Ambient { Off, FrozenFrame, Live }
+pub enum Ambient {
+    Off,
+    FrozenFrame,
+    Live,
+}
 #[derive(Clone, Copy, PartialEq)]
-pub enum Springs { Instant, Live } // Instant = 120ms fade, NOT a hard cut
+pub enum Springs {
+    Instant,
+    Live,
+} // Instant = 120ms fade, NOT a hard cut
 #[derive(Clone, Copy, PartialEq)]
-pub enum Particles { Off, Sparse, Full }
+pub enum Particles {
+    Off,
+    Sparse,
+    Full,
+}
 
 #[derive(Clone, Copy)]
 pub struct FxPolicy {
@@ -54,8 +65,15 @@ impl FxPolicy {
     };
 
     pub fn for_mode(mode: RunMode, reduced_motion: bool) -> Self {
-        let p = match mode { RunMode::Calm => Self::CALM, RunMode::Lively => Self::LIVELY };
-        if reduced_motion { p.reduced_motion() } else { p }
+        let p = match mode {
+            RunMode::Calm => Self::CALM,
+            RunMode::Lively => Self::LIVELY,
+        };
+        if reduced_motion {
+            p.reduced_motion()
+        } else {
+            p
+        }
     }
 
     /// Accessibility clamp. Fades survive; real motion does not.
@@ -71,10 +89,17 @@ impl FxPolicy {
     }
 
     pub fn state_change(self) -> Duration {
-        match self.springs { Springs::Instant => timing::CALM_FADE, Springs::Live => timing::LIVELY_SPRING }
+        match self.springs {
+            Springs::Instant => timing::CALM_FADE,
+            Springs::Live => timing::LIVELY_SPRING,
+        }
     }
 
     pub fn particle_count(self, full: usize) -> usize {
-        match self.particles { Particles::Off => 0, Particles::Sparse => full / 3, Particles::Full => full }
+        match self.particles {
+            Particles::Off => 0,
+            Particles::Sparse => full / 3,
+            Particles::Full => full,
+        }
     }
 }

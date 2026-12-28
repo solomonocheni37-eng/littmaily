@@ -50,16 +50,28 @@ pub fn apply(ctx: &Context) {
     style.spacing.item_spacing = egui::vec2(8.0, 7.0);
     style.spacing.button_padding = egui::vec2(10.0, 6.0);
     style.spacing.scroll.bar_width = 8.0;
-    style.text_styles.insert(egui::TextStyle::Body, FontId::proportional(14.0));
-    style.text_styles.insert(egui::TextStyle::Button, FontId::proportional(13.0));
-    style.text_styles.insert(egui::TextStyle::Small, FontId::proportional(11.0));
-    style.text_styles.insert(egui::TextStyle::Heading, FontId::proportional(20.0));
+    style
+        .text_styles
+        .insert(egui::TextStyle::Body, FontId::proportional(14.0));
+    style
+        .text_styles
+        .insert(egui::TextStyle::Button, FontId::proportional(13.0));
+    style
+        .text_styles
+        .insert(egui::TextStyle::Small, FontId::proportional(11.0));
+    style
+        .text_styles
+        .insert(egui::TextStyle::Heading, FontId::proportional(20.0));
     ctx.set_style(style);
 }
 
 fn font_files(dir: &std::path::Path, depth: u8, out: &mut Vec<std::path::PathBuf>) {
-    if depth == 0 { return; }
-    let Ok(rd) = std::fs::read_dir(dir) else { return };
+    if depth == 0 {
+        return;
+    }
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
     for e in rd.flatten() {
         let p = e.path();
         if p.is_dir() {
@@ -86,24 +98,51 @@ pub fn install_fonts(ctx: &Context) {
         font_files(&p, 3, &mut files);
     }
     let name = |p: &std::path::PathBuf| {
-        p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()
+        p.file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_default()
     };
-    let pick = files.iter().find(|p| {
+    let pick = files
+        .iter()
+        .find(|p| {
             let n = name(p);
             n == "Inter-Regular.otf" || n == "Inter-Regular.ttf"
         })
-        .or_else(|| files.iter().find(|p| { let n = name(p); n.contains("Inter") && n.contains("Regular") && !n.contains("Display") }))
-        .or_else(|| files.iter().find(|p| { let n = name(p); n.contains("Inter") && !n.contains("Display") }))
+        .or_else(|| {
+            files.iter().find(|p| {
+                let n = name(p);
+                n.contains("Inter") && n.contains("Regular") && !n.contains("Display")
+            })
+        })
+        .or_else(|| {
+            files.iter().find(|p| {
+                let n = name(p);
+                n.contains("Inter") && !n.contains("Display")
+            })
+        })
         .or_else(|| files.iter().find(|p| name(p) == "DejaVuSans.ttf"))
-        .or_else(|| files.iter().find(|p| { let n = name(p); n.contains("NotoSans") && n.contains("Regular") }));
+        .or_else(|| {
+            files.iter().find(|p| {
+                let n = name(p);
+                n.contains("NotoSans") && n.contains("Regular")
+            })
+        });
     let Some(path) = pick else {
         tracing::warn!("No suitable system font found; egui defaults may show tofu");
         return;
     };
-    let Ok(bytes) = std::fs::read(path) else { return };
+    let Ok(bytes) = std::fs::read(path) else {
+        return;
+    };
     let mut fonts = egui::FontDefinitions::default();
-    fonts.font_data.insert("body".to_owned(), egui::FontData::from_owned(bytes).into());
-    fonts.families.entry(egui::FontFamily::Proportional).or_default().insert(0, "body".to_owned());
+    fonts
+        .font_data
+        .insert("body".to_owned(), egui::FontData::from_owned(bytes).into());
+    fonts
+        .families
+        .entry(egui::FontFamily::Proportional)
+        .or_default()
+        .insert(0, "body".to_owned());
     ctx.set_fonts(fonts);
     tracing::info!("Loaded font: {}", path.display());
 }
@@ -114,8 +153,17 @@ pub fn desk_tint(warmth: f32) -> Color32 {
     Color32::from_rgb(l(0x1A, 0x3A), l(0x1B, 0x2C), l(0x2E, 0x2A))
 }
 
-pub fn fit_text(p: &egui::Painter, pos: Pos2, max_w: f32, text: &str, font: FontId, color: Color32) -> f32 {
-    if max_w <= 4.0 || text.is_empty() { return 0.0; }
+pub fn fit_text(
+    p: &egui::Painter,
+    pos: Pos2,
+    max_w: f32,
+    text: &str,
+    font: FontId,
+    color: Color32,
+) -> f32 {
+    if max_w <= 4.0 || text.is_empty() {
+        return 0.0;
+    }
     let g = p.layout_no_wrap(text.to_owned(), font.clone(), color);
     if g.size().x <= max_w {
         let w = g.size().x;
@@ -127,7 +175,11 @@ pub fn fit_text(p: &egui::Painter, pos: Pos2, max_w: f32, text: &str, font: Font
     while lo < hi {
         let mid = (lo + hi + 1) / 2;
         let s: String = chars[..mid].iter().collect::<String>() + "…";
-        if p.layout_no_wrap(s, font.clone(), color).size().x <= max_w { lo = mid; } else { hi = mid - 1; }
+        if p.layout_no_wrap(s, font.clone(), color).size().x <= max_w {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
     }
     let s: String = chars[..lo].iter().collect::<String>() + "…";
     let g = p.layout_no_wrap(s, font, color);
@@ -142,13 +194,25 @@ pub fn right_text(p: &egui::Painter, right: f32, y: f32, text: &str, font: FontI
 }
 
 pub fn sender_name(from: &str) -> String {
-    let n = from.split('<').next().unwrap_or(from).trim().trim_matches('"').trim();
-    if n.is_empty() { sender_addr(from) } else { n.to_string() }
+    let n = from
+        .split('<')
+        .next()
+        .unwrap_or(from)
+        .trim()
+        .trim_matches('"')
+        .trim();
+    if n.is_empty() {
+        sender_addr(from)
+    } else {
+        n.to_string()
+    }
 }
 
 pub fn sender_addr(from: &str) -> String {
     if let (Some(a), Some(b)) = (from.find('<'), from.find('>')) {
-        if b > a + 1 { return from[a + 1..b].trim().to_string(); }
+        if b > a + 1 {
+            return from[a + 1..b].trim().to_string();
+        }
     }
     from.trim().to_string()
 }
@@ -156,16 +220,28 @@ pub fn sender_addr(from: &str) -> String {
 pub fn initials(name: &str) -> String {
     let mut out = String::new();
     for w in name.split_whitespace().take(2) {
-        if let Some(c) = w.chars().next() { out.extend(c.to_uppercase()); }
+        if let Some(c) = w.chars().next() {
+            out.extend(c.to_uppercase());
+        }
     }
-    if out.is_empty() { out.push('?'); }
+    if out.is_empty() {
+        out.push('?');
+    }
     out
 }
 
 pub fn avatar_color(name: &str) -> Color32 {
-    const C: [Color32; 6] = [CORAL, MINT, GOLD, Color32::from_rgb(0x9B, 0x8C, 0xFF),
-        Color32::from_rgb(0x7F, 0xD4, 0x8A), Color32::from_rgb(0xFF, 0x9E, 0x6B)];
-    let h = name.bytes().fold(0u32, |a, b| a.wrapping_mul(31).wrapping_add(b as u32));
+    const C: [Color32; 6] = [
+        CORAL,
+        MINT,
+        GOLD,
+        Color32::from_rgb(0x9B, 0x8C, 0xFF),
+        Color32::from_rgb(0x7F, 0xD4, 0x8A),
+        Color32::from_rgb(0xFF, 0x9E, 0x6B),
+    ];
+    let h = name
+        .bytes()
+        .fold(0u32, |a, b| a.wrapping_mul(31).wrapping_add(b as u32));
     C[(h % 6) as usize]
 }
 
@@ -174,20 +250,30 @@ pub fn rel_time(date: &Option<String>) -> String {
     match chrono::DateTime::parse_from_rfc2822(d) {
         Ok(dt) => {
             let s = (chrono::Utc::now() - dt.with_timezone(&chrono::Utc)).num_seconds();
-            if s < 60 { "now".into() }
-            else if s < 3600 { format!("{}m", s / 60) }
-            else if s < 86400 { format!("{}h", s / 3600) }
-            else if s < 86400 * 30 { format!("{}d", s / 86400) }
-            else { dt.format("%b %d").to_string() }
+            if s < 60 {
+                "now".into()
+            } else if s < 3600 {
+                format!("{}m", s / 60)
+            } else if s < 86400 {
+                format!("{}h", s / 3600)
+            } else if s < 86400 * 30 {
+                format!("{}d", s / 86400)
+            } else {
+                dt.format("%b %d").to_string()
+            }
         }
         Err(_) => d.chars().take(10).collect(),
     }
 }
 
 pub fn human_size(n: usize) -> String {
-    if n < 1024 { format!("{n} B") }
-    else if n < 1024 * 1024 { format!("{:.1} KB", n as f32 / 1024.0) }
-    else { format!("{:.1} MB", n as f32 / (1024.0 * 1024.0)) }
+    if n < 1024 {
+        format!("{n} B")
+    } else if n < 1024 * 1024 {
+        format!("{:.1} KB", n as f32 / 1024.0)
+    } else {
+        format!("{:.1} MB", n as f32 / (1024.0 * 1024.0))
+    }
 }
 
 fn hsl_to_rgb(h: f32, s: f32, l: f32) -> [u8; 3] {
@@ -238,7 +324,11 @@ pub fn identicon(seed: &str) -> egui::ColorImage {
             let gx = x / CELL;
             let gy = y / CELL;
             let cx = if gx >= 3 { 4 - gx } else { gx };
-            let c = if (h >> (cx * 5 + gy)) & 1 == 1 { fg } else { bg };
+            let c = if (h >> (cx * 5 + gy)) & 1 == 1 {
+                fg
+            } else {
+                bg
+            };
             rgba.extend_from_slice(&[c[0], c[1], c[2], if inside { 255 } else { 0 }]);
         }
     }

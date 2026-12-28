@@ -38,7 +38,9 @@ pub struct Lanes {
 }
 
 static LANES: OnceLock<Lanes> = OnceLock::new();
-pub fn lanes() -> &'static Lanes { LANES.get_or_init(Lanes::default) }
+pub fn lanes() -> &'static Lanes {
+    LANES.get_or_init(Lanes::default)
+}
 
 pub struct Lease<'a> {
     guard: MutexGuard<'a, HashMap<String, Pooled>>,
@@ -48,7 +50,11 @@ pub struct Lease<'a> {
 
 impl<'a> Lease<'a> {
     pub fn sess(&mut self) -> &mut ImapSession {
-        &mut self.guard.get_mut(&self.key).expect("leased session present").sess
+        &mut self
+            .guard
+            .get_mut(&self.key)
+            .expect("leased session present")
+            .sess
     }
     pub fn selected(&self) -> Option<String> {
         self.guard.get(&self.key).and_then(|p| p.selected.clone())
@@ -62,12 +68,16 @@ impl<'a> Lease<'a> {
             p.rw = rw;
         }
     }
-    pub fn mark_broken(&mut self) { self.broken = true; }
+    pub fn mark_broken(&mut self) {
+        self.broken = true;
+    }
 }
 
 impl Drop for Lease<'_> {
     fn drop(&mut self) {
-        if self.broken { self.guard.remove(&self.key); }
+        if self.broken {
+            self.guard.remove(&self.key);
+        }
     }
 }
 
@@ -76,17 +86,35 @@ pub async fn lease<'a>(map: &'a Map, acc: &Account) -> Result<Lease<'a>, String>
     let mut guard = map.lock().await;
     let waited = t.elapsed().as_millis();
     if !guard.contains_key(&acc.id) {
-        let s = match tokio::time::timeout(CONNECT_TIMEOUT, super::session::imap_session(acc)).await {
+        let s = match tokio::time::timeout(CONNECT_TIMEOUT, super::session::imap_session(acc)).await
+        {
             Ok(Ok(s)) => s,
             Ok(Err(e)) => return Err(e),
-            Err(_) => return Err(format!(
-                "IMAP connect timed out after {}s (DNS, network, or keyring).",
-                CONNECT_TIMEOUT.as_secs())),
+            Err(_) => {
+                return Err(format!(
+                    "IMAP connect timed out after {}s (DNS, network, or keyring).",
+                    CONNECT_TIMEOUT.as_secs()
+                ));
+            }
         };
-        guard.insert(acc.id.clone(), Pooled { sess: s, selected: None, rw: false });
+        guard.insert(
+            acc.id.clone(),
+            Pooled {
+                sess: s,
+                selected: None,
+                rw: false,
+            },
+        );
     }
-    tracing::info!("lease: queue {waited}ms, total {}ms", t.elapsed().as_millis());
-    Ok(Lease { guard, key: acc.id.clone(), broken: false })
+    tracing::info!(
+        "lease: queue {waited}ms, total {}ms",
+        t.elapsed().as_millis()
+    );
+    Ok(Lease {
+        guard,
+        key: acc.id.clone(),
+        broken: false,
+    })
 }
 
 /// Open `mailbox` only if it isn't already current on this session.
@@ -104,10 +132,17 @@ pub async fn ensure(lease: &mut Lease<'_>, mailbox: &str, rw: bool) -> Result<()
     match res {
         Ok(_) => {
             lease.set_selected(mailbox.to_string(), rw);
-            tracing::info!("{} {mailbox}: {}ms", if rw { "select" } else { "examine" }, t.elapsed().as_millis());
+            tracing::info!(
+                "{} {mailbox}: {}ms",
+                if rw { "select" } else { "examine" },
+                t.elapsed().as_millis()
+            );
             Ok(())
         }
-        Err(e) => { lease.mark_broken(); Err(e.to_string()) }
+        Err(e) => {
+            lease.mark_broken();
+            Err(e.to_string())
+        }
     }
 }
 

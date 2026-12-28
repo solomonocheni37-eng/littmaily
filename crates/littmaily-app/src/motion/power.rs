@@ -6,13 +6,25 @@ use serde::{Deserialize, Serialize};
 use std::time::Duration;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize, Default)]
-pub enum PowerPlan { Calm, Lively, #[default] Auto }
+pub enum PowerPlan {
+    Calm,
+    Lively,
+    #[default]
+    Auto,
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum RunMode { Calm, Lively }
+pub enum RunMode {
+    Calm,
+    Lively,
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum PowerState { OnAC, OnBattery, NoBattery }
+pub enum PowerState {
+    OnAC,
+    OnBattery,
+    NoBattery,
+}
 
 pub const POWER_POLL_SECS: u64 = 30;
 
@@ -52,7 +64,9 @@ fn probe() -> PowerState {
             }
         }
     }
-    if !saw_battery { return PowerState::NoBattery; }
+    if !saw_battery {
+        return PowerState::NoBattery;
+    }
     match mains_online {
         Some(true) => PowerState::OnAC,
         Some(false) => PowerState::OnBattery,
@@ -70,18 +84,24 @@ fn probe() -> PowerState {
 /// event-driven, never a per-frame poll.
 pub fn spawn_poller(ctx: egui::Context) -> std::sync::mpsc::Receiver<PowerState> {
     let (tx, rx) = std::sync::mpsc::channel();
-    let _ = std::thread::Builder::new().name("power-probe".into()).spawn(move || {
-        let mut last = probe();
-        if tx.send(last).is_err() { return; }
-        loop {
-            std::thread::sleep(Duration::from_secs(POWER_POLL_SECS));
-            let now = probe();
-            if now != last {
-                last = now;
-                if tx.send(now).is_err() { break; }
-                ctx.request_repaint();
+    let _ = std::thread::Builder::new()
+        .name("power-probe".into())
+        .spawn(move || {
+            let mut last = probe();
+            if tx.send(last).is_err() {
+                return;
             }
-        }
-    });
+            loop {
+                std::thread::sleep(Duration::from_secs(POWER_POLL_SECS));
+                let now = probe();
+                if now != last {
+                    last = now;
+                    if tx.send(now).is_err() {
+                        break;
+                    }
+                    ctx.request_repaint();
+                }
+            }
+        });
     rx
 }

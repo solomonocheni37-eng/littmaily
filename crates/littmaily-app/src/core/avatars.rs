@@ -6,8 +6,15 @@ use std::time::Duration;
 const UA: &str = "Mozilla/5.0 (X11; Linux x86_64) Littmaily/0.2";
 
 pub fn domain_of(addr: &str) -> Option<String> {
-    let d = addr.rsplit('@').next()?.trim().trim_end_matches('.').to_lowercase();
-    if d.is_empty() || !d.contains('.') || d.contains(' ') { return None; }
+    let d = addr
+        .rsplit('@')
+        .next()?
+        .trim()
+        .trim_end_matches('.')
+        .to_lowercase();
+    if d.is_empty() || !d.contains('.') || d.contains(' ') {
+        return None;
+    }
     Some(d)
 }
 
@@ -29,17 +36,26 @@ async fn get_bytes(c: &reqwest::Client, mut url: reqwest::Url, cap: usize) -> Op
             url = url.join(loc).ok()?;
             continue;
         }
-        if !r.status().is_success() { return None; }
+        if !r.status().is_success() {
+            return None;
+        }
         let mut r = r;
         let mut out = Vec::new();
         loop {
             match r.chunk().await {
                 Ok(Some(b)) => {
                     out.extend_from_slice(&b);
-                    if out.len() > cap { return None; }
+                    if out.len() > cap {
+                        return None;
+                    }
                 }
                 Ok(None) => break,
-                Err(_) => { if out.is_empty() { return None; } break; }
+                Err(_) => {
+                    if out.is_empty() {
+                        return None;
+                    }
+                    break;
+                }
             }
         }
         return if out.is_empty() { None } else { Some(out) };
@@ -49,7 +65,9 @@ async fn get_bytes(c: &reqwest::Client, mut url: reqwest::Url, cap: usize) -> Op
 
 fn decode(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
     let img = image::load_from_memory(bytes).ok()?;
-    if img.width() == 0 || img.height() == 0 || img.width() > 4096 || img.height() > 4096 { return None; }
+    if img.width() == 0 || img.height() == 0 || img.width() > 4096 || img.height() > 4096 {
+        return None;
+    }
     let rgba = img.thumbnail(64, 64).to_rgba8();
     let (w, h) = rgba.dimensions();
     Some((w, h, rgba.into_raw()))
@@ -61,12 +79,19 @@ fn icon_links(html: &str, base: &reqwest::Url) -> Vec<String> {
     let mut i = 0usize;
     while let Some(p) = lower[i..].find("<link") {
         let st = i + p;
-        let Some(e) = lower[st..].find('>') else { break };
+        let Some(e) = lower[st..].find('>') else {
+            break;
+        };
         let tag = &html[st..st + e];
         let tl = tag.to_lowercase();
         i = st + e + 1;
-        if !(tl.contains("rel=\"icon\"") || tl.contains("rel='icon'")
-            || tl.contains("shortcut icon") || tl.contains("apple-touch-icon")) { continue; }
+        if !(tl.contains("rel=\"icon\"")
+            || tl.contains("rel='icon'")
+            || tl.contains("shortcut icon")
+            || tl.contains("apple-touch-icon"))
+        {
+            continue;
+        }
         if let Some(hp) = tl.find("href=") {
             let rest = &tag[hp + 5..];
             let rest = rest.trim_start();
@@ -80,13 +105,19 @@ fn icon_links(html: &str, base: &reqwest::Url) -> Vec<String> {
                 body.find(q).unwrap_or(body.len())
             };
             let href = body[..end].trim();
-            if href.is_empty() || href.starts_with("data:") { continue; }
+            if href.is_empty() || href.starts_with("data:") {
+                continue;
+            }
             if let Ok(u) = base.join(href) {
                 let s = u.to_string();
-                if !out.contains(&s) { out.push(s); }
+                if !out.contains(&s) {
+                    out.push(s);
+                }
             }
         }
-        if out.len() >= 4 { break; }
+        if out.len() >= 4 {
+            break;
+        }
     }
     out
 }
@@ -97,12 +128,16 @@ pub async fn fetch(domain: &str) -> Option<Vec<u8>> {
     let base = reqwest::Url::parse(&format!("https://{domain}/")).ok()?;
 
     let mut candidates: Vec<reqwest::Url> = Vec::new();
-    if let Ok(u) = base.join("/favicon.ico") { candidates.push(u); }
+    if let Ok(u) = base.join("/favicon.ico") {
+        candidates.push(u);
+    }
 
     if let Some(bytes) = get_bytes(&c, base.clone(), 256 * 1024).await {
         let html = String::from_utf8_lossy(&bytes);
         for link in icon_links(&html, &base) {
-            if let Ok(u) = reqwest::Url::parse(&link) { candidates.push(u); }
+            if let Ok(u) = reqwest::Url::parse(&link) {
+                candidates.push(u);
+            }
         }
     }
 
@@ -130,9 +165,15 @@ pub async fn fetch_favicon_service(domain: &str) -> Option<Vec<u8>> {
         format!("https://www.google.com/s2/favicons?domain={domain}&sz=64"),
     ];
     for u in urls {
-        let Ok(url) = reqwest::Url::parse(&u) else { continue };
-        if super::remote::validate(&url).await.is_err() { continue; }
-        let Some(bytes) = get_bytes(&c, url, 512 * 1024).await else { continue };
+        let Ok(url) = reqwest::Url::parse(&u) else {
+            continue;
+        };
+        if super::remote::validate(&url).await.is_err() {
+            continue;
+        }
+        let Some(bytes) = get_bytes(&c, url, 512 * 1024).await else {
+            continue;
+        };
         if let Some((w, h, rgba)) = decode(&bytes) {
             let mut out = Vec::with_capacity(8 + rgba.len());
             out.extend_from_slice(&w.to_le_bytes());

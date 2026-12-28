@@ -3,7 +3,9 @@ use crate::motion::power::PowerPlan;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
-fn default_true() -> bool { true }
+fn default_true() -> bool {
+    true
+}
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -49,7 +51,9 @@ pub fn load() -> Config {
 
 pub fn save(cfg: &Config) {
     let p = path();
-    if let Some(dir) = p.parent() { let _ = std::fs::create_dir_all(dir); }
+    if let Some(dir) = p.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
     if let Ok(bytes) = serde_json::to_vec_pretty(cfg) {
         if let Err(e) = std::fs::write(&p, bytes) {
             tracing::warn!("config save failed: {e}");

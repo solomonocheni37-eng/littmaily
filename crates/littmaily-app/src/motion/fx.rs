@@ -8,7 +8,11 @@ use rand::Rng;
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, PartialEq)]
-pub enum EffectKind { Puff, Float, Flash }
+pub enum EffectKind {
+    Puff,
+    Float,
+    Flash,
+}
 
 pub struct Effect {
     pub kind: EffectKind,
@@ -28,11 +32,17 @@ pub struct Fx {
 }
 
 impl Fx {
-    pub fn len(&self) -> usize { self.items.len() }
-    pub fn is_empty(&self) -> bool { self.items.is_empty() }
+    pub fn len(&self) -> usize {
+        self.items.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
 
     fn push(&mut self, e: Effect) {
-        if self.items.len() < 400 { self.items.push(e); }
+        if self.items.len() < 400 {
+            self.items.push(e);
+        }
     }
 
     /// Calm: one 120ms fade instead of motion. Lively: a real puff.
@@ -40,9 +50,15 @@ impl Fx {
         let n = policy.particle_count(18);
         if n == 0 {
             self.push(Effect {
-                kind: EffectKind::Flash, born: now, ends_at: now + timing::CALM_FADE,
-                kill_at: Some(now + timing::CALM_FADE), pos, vel: Vec2::ZERO,
-                text: String::new(), color, size: 26.0,
+                kind: EffectKind::Flash,
+                born: now,
+                ends_at: now + timing::CALM_FADE,
+                kill_at: Some(now + timing::CALM_FADE),
+                pos,
+                vel: Vec2::ZERO,
+                text: String::new(),
+                color,
+                size: 26.0,
             });
             return;
         }
@@ -65,12 +81,29 @@ impl Fx {
         }
     }
 
-    pub fn float(&mut self, pos: Pos2, text: &str, color: Color32, policy: &FxPolicy, now: Instant) {
-        let ttl = if policy.toast_motion { timing::LIVELY_SPRING * 3 } else { timing::CALM_FADE };
+    pub fn float(
+        &mut self,
+        pos: Pos2,
+        text: &str,
+        color: Color32,
+        policy: &FxPolicy,
+        now: Instant,
+    ) {
+        let ttl = if policy.toast_motion {
+            timing::LIVELY_SPRING * 3
+        } else {
+            timing::CALM_FADE
+        };
         self.push(Effect {
-            kind: EffectKind::Float, born: now, ends_at: now + ttl,
-            kill_at: Some(now + timing::SETTLE), pos, vel: egui::vec2(0.0, -34.0),
-            text: text.to_string(), color, size: 15.0,
+            kind: EffectKind::Float,
+            born: now,
+            ends_at: now + ttl,
+            kill_at: Some(now + timing::SETTLE),
+            pos,
+            vel: egui::vec2(0.0, -34.0),
+            text: text.to_string(),
+            color,
+            size: 15.0,
         });
     }
 
@@ -78,9 +111,15 @@ impl Fx {
     pub fn flash(&mut self, color: Color32, policy: &FxPolicy, now: Instant) {
         let ttl = policy.state_change() * 2;
         self.push(Effect {
-            kind: EffectKind::Flash, born: now, ends_at: now + ttl,
-            kill_at: Some(now + timing::SETTLE), pos: Pos2::ZERO, vel: Vec2::ZERO,
-            text: String::new(), color, size: 1.0,
+            kind: EffectKind::Flash,
+            born: now,
+            ends_at: now + ttl,
+            kill_at: Some(now + timing::SETTLE),
+            pos: Pos2::ZERO,
+            vel: Vec2::ZERO,
+            text: String::new(),
+            color,
+            size: 1.0,
         });
     }
 
@@ -92,7 +131,9 @@ impl Fx {
                     e.vel *= 1.0 - 1.6 * dt;
                     e.pos += e.vel * dt;
                 }
-                EffectKind::Float => { e.pos += e.vel * dt; }
+                EffectKind::Float => {
+                    e.pos += e.vel * dt;
+                }
                 EffectKind::Flash => {}
             }
         }
@@ -124,8 +165,13 @@ impl Fx {
                     painter.circle_filled(e.pos, e.size * (1.0 - t * 0.5), c);
                 }
                 EffectKind::Float => {
-                    painter.text(e.pos, egui::Align2::CENTER_CENTER, &e.text,
-                        egui::FontId::proportional(e.size), c);
+                    painter.text(
+                        e.pos,
+                        egui::Align2::CENTER_CENTER,
+                        &e.text,
+                        egui::FontId::proportional(e.size),
+                        c,
+                    );
                 }
                 EffectKind::Flash => {
                     if e.pos == Pos2::ZERO {
@@ -139,4 +185,6 @@ impl Fx {
     }
 }
 
-pub fn warm() -> Color32 { theme::GOLD }
+pub fn warm() -> Color32 {
+    theme::GOLD
+}

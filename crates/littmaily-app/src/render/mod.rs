@@ -1,9 +1,9 @@
 //! Native HTML email renderer: parse -> cascade -> layout -> egui paint.
 //! Self-contained tag-soup parser (no external HTML crate) so the API surface
 //! is fully under our control. Only visible shapes are painted each frame.
-pub mod style;
 pub mod debug;
 pub mod layout;
+pub mod style;
 
 use std::collections::HashMap;
 use style::Style;
@@ -29,19 +29,28 @@ pub struct Doc {
 }
 
 impl Doc {
-    pub fn el(&self, i: usize) -> &El { &self.els[i] }
+    pub fn el(&self, i: usize) -> &El {
+        &self.els[i]
+    }
 }
 
 fn decode_entities(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut chars = s.chars();
     while let Some(c) = chars.next() {
-        if c != '&' { out.push(c); continue; }
+        if c != '&' {
+            out.push(c);
+            continue;
+        }
         let mut ent = String::new();
         for t in chars.by_ref() {
-            if t == ';' { break; }
+            if t == ';' {
+                break;
+            }
             ent.push(t);
-            if ent.len() > 10 { break; }
+            if ent.len() > 10 {
+                break;
+            }
         }
         match ent.as_str() {
             "amp" => out.push('&'),
@@ -97,7 +106,8 @@ fn decode_entities(s: &str) -> String {
             "shy" => {}
             _ => {
                 if let Some(n) = ent.strip_prefix('#') {
-                    let code = if let Some(h) = n.strip_prefix('x').or_else(|| n.strip_prefix('X')) {
+                    let code = if let Some(h) = n.strip_prefix('x').or_else(|| n.strip_prefix('X'))
+                    {
                         u32::from_str_radix(h, 16).ok()
                     } else {
                         n.parse::<u32>().ok()
@@ -119,7 +129,10 @@ fn collapse_ws(s: &str) -> String {
     let mut sp = false;
     for c in s.chars() {
         if c.is_whitespace() {
-            if !sp { out.push(' '); sp = true; }
+            if !sp {
+                out.push(' ');
+                sp = true;
+            }
         } else {
             out.push(c);
             sp = false;
@@ -129,8 +142,23 @@ fn collapse_ws(s: &str) -> String {
 }
 
 fn is_void(tag: &str) -> bool {
-    matches!(tag, "area" | "base" | "br" | "col" | "embed" | "hr" | "img"
-        | "input" | "link" | "meta" | "param" | "source" | "track" | "wbr")
+    matches!(
+        tag,
+        "area"
+            | "base"
+            | "br"
+            | "col"
+            | "embed"
+            | "hr"
+            | "img"
+            | "input"
+            | "link"
+            | "meta"
+            | "param"
+            | "source"
+            | "track"
+            | "wbr"
+    )
 }
 
 /// Find `>` closing a tag, ignoring `>` inside quoted attribute values.
@@ -141,10 +169,17 @@ fn scan_tag(src: &str, lt: usize) -> Option<usize> {
     while i < b.len() {
         let c = b[i];
         match quote {
-            Some(q) => { if c == q { quote = None; } }
+            Some(q) => {
+                if c == q {
+                    quote = None;
+                }
+            }
             None => {
-                if c == b'"' || c == b'\'' { quote = Some(c); }
-                else if c == b'>' { return Some(i); }
+                if c == b'"' || c == b'\'' {
+                    quote = Some(c);
+                } else if c == b'>' {
+                    return Some(i);
+                }
             }
         }
         i += 1;
@@ -158,9 +193,7 @@ fn find_close(src: &str, from: usize, name: &str) -> Option<(usize, usize)> {
     let nb = name.as_bytes();
     let mut i = from;
     while i + 2 + nb.len() <= b.len() {
-        if b[i] == b'<' && b[i + 1] == b'/'
-            && b[i + 2..i + 2 + nb.len()].eq_ignore_ascii_case(nb)
-        {
+        if b[i] == b'<' && b[i + 1] == b'/' && b[i + 2..i + 2 + nb.len()].eq_ignore_ascii_case(nb) {
             let after = i + 2 + nb.len();
             if after >= b.len() || b[after] == b'>' || (b[after] as char).is_whitespace() {
                 let gt = src[i..].find('>')? + i;
@@ -177,38 +210,61 @@ fn parse_attrs(src: &str) -> HashMap<String, String> {
     let mut i = 0usize;
     let mut out = HashMap::new();
     while i < b.len() {
-        while i < b.len() && (b[i] as char).is_whitespace() { i += 1; }
-        if i >= b.len() { break; }
+        while i < b.len() && (b[i] as char).is_whitespace() {
+            i += 1;
+        }
+        if i >= b.len() {
+            break;
+        }
         let start = i;
-        while i < b.len() && !matches!(b[i], b'=' | b' ' | b'\t' | b'\n' | b'\r' | b'/') { i += 1; }
-        if i == start { i += 1; continue; }
+        while i < b.len() && !matches!(b[i], b'=' | b' ' | b'\t' | b'\n' | b'\r' | b'/') {
+            i += 1;
+        }
+        if i == start {
+            i += 1;
+            continue;
+        }
         let name = src[start..i].to_lowercase();
-        while i < b.len() && (b[i] as char).is_whitespace() { i += 1; }
+        while i < b.len() && (b[i] as char).is_whitespace() {
+            i += 1;
+        }
         let mut val = String::new();
         if i < b.len() && b[i] == b'=' {
             i += 1;
-            while i < b.len() && (b[i] as char).is_whitespace() { i += 1; }
+            while i < b.len() && (b[i] as char).is_whitespace() {
+                i += 1;
+            }
             if i < b.len() && (b[i] == b'"' || b[i] == b'\'') {
                 let q = b[i];
                 i += 1;
                 let vs = i;
-                while i < b.len() && b[i] != q { i += 1; }
+                while i < b.len() && b[i] != q {
+                    i += 1;
+                }
                 val = src[vs..i].to_string();
-                if i < b.len() { i += 1; }
+                if i < b.len() {
+                    i += 1;
+                }
             } else {
                 let vs = i;
-                while i < b.len() && !(b[i] as char).is_whitespace() && b[i] != b'>' { i += 1; }
+                while i < b.len() && !(b[i] as char).is_whitespace() && b[i] != b'>' {
+                    i += 1;
+                }
                 val = src[vs..i].to_string();
             }
         }
-        if !name.is_empty() { out.insert(name, decode_entities(&val)); }
+        if !name.is_empty() {
+            out.insert(name, decode_entities(&val));
+        }
     }
     out
 }
 
 fn push_text(els: &mut Vec<El>, parent: usize, raw: &str) {
     let t = collapse_ws(&decode_entities(raw));
-    if t.is_empty() { return; }
+    if t.is_empty() {
+        return;
+    }
     if let Some(Node::Text(prev)) = els[parent].children.last_mut() {
         prev.push_str(&t);
         return;
@@ -220,14 +276,21 @@ fn push_text(els: &mut Vec<El>, parent: usize, raw: &str) {
 fn close_top(stack: &mut Vec<usize>, els: &[El], tags: &[&str]) {
     while stack.len() > 1 {
         let top = *stack.last().unwrap();
-        if tags.contains(&els[top].tag.as_str()) { stack.pop(); } else { break; }
+        if tags.contains(&els[top].tag.as_str()) {
+            stack.pop();
+        } else {
+            break;
+        }
     }
 }
 
 pub fn parse(html: &str) -> Doc {
     let mut els: Vec<El> = vec![El {
-        tag: "body".into(), attrs: HashMap::new(), children: Vec::new(),
-        parent: 0, style: Style::default(),
+        tag: "body".into(),
+        attrs: HashMap::new(),
+        children: Vec::new(),
+        parent: 0,
+        style: Style::default(),
     }];
     let mut stack: Vec<usize> = vec![0];
     let mut css = String::new();
@@ -240,17 +303,25 @@ pub fn parse(html: &str) -> Doc {
             break;
         };
         let lt = pos + rel;
-        if lt > pos { push_text(&mut els, *stack.last().unwrap(), &src[pos..lt]); }
+        if lt > pos {
+            push_text(&mut els, *stack.last().unwrap(), &src[pos..lt]);
+        }
 
         if src[lt..].starts_with("<!--") {
             match src[lt + 4..].find("-->") {
-                Some(e) => { pos = lt + 4 + e + 3; continue; }
+                Some(e) => {
+                    pos = lt + 4 + e + 3;
+                    continue;
+                }
                 None => break,
             }
         }
         if src[lt..].starts_with("<!") || src[lt..].starts_with("<?") {
             match src[lt..].find('>') {
-                Some(e) => { pos = lt + e + 1; continue; }
+                Some(e) => {
+                    pos = lt + e + 1;
+                    continue;
+                }
                 None => break,
             }
         }
@@ -260,7 +331,9 @@ pub fn parse(html: &str) -> Doc {
         };
         let inner = &src[lt + 1..gt];
         pos = gt + 1;
-        if inner.trim().is_empty() { continue; }
+        if inner.trim().is_empty() {
+            continue;
+        }
 
         if let Some(close) = inner.strip_prefix('/') {
             let name = close.trim().to_lowercase();
@@ -274,7 +347,9 @@ pub fn parse(html: &str) -> Doc {
         let body = inner.trim_end().trim_end_matches('/');
         let name_end = body.find(|c: char| c.is_whitespace()).unwrap_or(body.len());
         let name = body[..name_end].to_lowercase();
-        if name.is_empty() { continue; }
+        if name.is_empty() {
+            continue;
+        }
         let attrs = parse_attrs(&body[name_end..]);
 
         if name == "style" {
@@ -285,7 +360,9 @@ pub fn parse(html: &str) -> Doc {
             continue;
         }
         if name == "script" || name == "noscript" {
-            if let Some((_, after)) = find_close(src, pos, &name) { pos = after; }
+            if let Some((_, after)) = find_close(src, pos, &name) {
+                pos = after;
+            }
             continue;
         }
 
@@ -294,21 +371,34 @@ pub fn parse(html: &str) -> Doc {
             "li" => close_top(&mut stack, &els, &["li"]),
             "td" | "th" => close_top(&mut stack, &els, &["td", "th"]),
             "tr" => close_top(&mut stack, &els, &["td", "th", "tr"]),
-            "thead" | "tbody" | "tfoot" =>
-                close_top(&mut stack, &els, &["td", "th", "tr", "thead", "tbody", "tfoot"]),
+            "thead" | "tbody" | "tfoot" => close_top(
+                &mut stack,
+                &els,
+                &["td", "th", "tr", "thead", "tbody", "tfoot"],
+            ),
             _ => {}
         }
 
         let parent = *stack.last().unwrap();
         let idx = els.len();
-        els.push(El { tag: name.clone(), attrs, children: Vec::new(), parent, style: Style::default() });
+        els.push(El {
+            tag: name.clone(),
+            attrs,
+            children: Vec::new(),
+            parent,
+            style: Style::default(),
+        });
         els[parent].children.push(Node::El(idx));
-        if !self_closing && !is_void(&name) { stack.push(idx); }
+        if !self_closing && !is_void(&name) {
+            stack.push(idx);
+        }
     }
 
     if els[0].children.is_empty() {
         let t = collapse_ws(&decode_entities(html));
-        if !t.is_empty() { els[0].children.push(Node::Text(t)); }
+        if !t.is_empty() {
+            els[0].children.push(Node::Text(t));
+        }
     }
 
     let rules = style::parse_stylesheet(&css);
@@ -323,16 +413,21 @@ pub fn remote_urls(doc: &Doc) -> Vec<String> {
     for el in &doc.els {
         if el.tag == "img" {
             if let Some(src) = el.attrs.get("src") {
-                if (src.starts_with("http://") || src.starts_with("https://")) && !out.contains(src) {
+                if (src.starts_with("http://") || src.starts_with("https://")) && !out.contains(src)
+                {
                     out.push(src.clone());
                 }
             }
         }
         if let Some(bg) = el.attrs.get("background") {
-            if bg.starts_with("http") && !out.contains(bg) { out.push(bg.clone()); }
+            if bg.starts_with("http") && !out.contains(bg) {
+                out.push(bg.clone());
+            }
         }
         if let Some(u) = &el.style.background_image {
-            if u.starts_with("http") && !out.contains(u) { out.push(u.clone()); }
+            if u.starts_with("http") && !out.contains(u) {
+                out.push(u.clone());
+            }
         }
     }
     out
@@ -344,7 +439,8 @@ mod tests {
 
     #[test]
     fn parses_nested_table_and_text() {
-        let d = parse("<html><body><table><tr><td>Hi</td><td>There</td></tr></table></body></html>");
+        let d =
+            parse("<html><body><table><tr><td>Hi</td><td>There</td></tr></table></body></html>");
         let tags: Vec<&str> = d.els.iter().map(|e| e.tag.as_str()).collect();
         assert!(tags.contains(&"table"));
         assert!(tags.contains(&"td"));

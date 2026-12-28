@@ -10,11 +10,24 @@ pub struct Spring {
 
 impl Spring {
     pub fn new(value: f32, duration: f32) -> Self {
-        Self { value, target: value, velocity: 0.0, duration }
+        Self {
+            value,
+            target: value,
+            velocity: 0.0,
+            duration,
+        }
     }
-    pub fn set_target(&mut self, t: f32) { self.target = t; }
-    pub fn snap(&mut self, v: f32) { self.value = v; self.target = v; self.velocity = 0.0; }
-    pub fn kick(&mut self, impulse: f32) { self.velocity += impulse; }
+    pub fn set_target(&mut self, t: f32) {
+        self.target = t;
+    }
+    pub fn snap(&mut self, v: f32) {
+        self.value = v;
+        self.target = v;
+        self.velocity = 0.0;
+    }
+    pub fn kick(&mut self, impulse: f32) {
+        self.velocity += impulse;
+    }
 
     pub fn step(&mut self, dt: f32) {
         let w = 2.0 / self.duration.max(0.02);
@@ -38,7 +51,9 @@ mod tests {
     fn converges_without_overshoot_sign_flip() {
         let mut s = Spring::new(0.0, 0.25);
         s.set_target(1.0);
-        for _ in 0..120 { s.step(1.0 / 60.0); }
+        for _ in 0..120 {
+            s.step(1.0 / 60.0);
+        }
         assert!((s.value - 1.0).abs() < 0.01, "value={}", s.value);
         assert!(s.settled());
     }
