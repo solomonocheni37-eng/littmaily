@@ -475,7 +475,15 @@ impl App {
             };
         }
         if let BodyState::Ready(b) = &self.body {
-            c.body = crate::core::mime::quote_reply(&b.from, &b.date, &b.text);
+            if forward {
+                let fwd_subject = c.subject.clone();
+                c.body = format!(
+                    "\n\n---------- Forwarded message ----------\nFrom: {}\nDate: {}\nSubject: {}\n\n{}",
+                    b.from, b.date, fwd_subject, b.text
+                );
+            } else {
+                c.body = crate::core::mime::quote_reply(&b.from, &b.date, &b.text);
+            }
         }
         self.compose = Some(c);
     }
@@ -867,8 +875,8 @@ impl eframe::App for App {
                         i.key_pressed(egui::Key::U),
                         i.key_pressed(egui::Key::C),
                         i.key_pressed(egui::Key::R),
-                        i.key_pressed(egui::Key::F),
-                        i.key_pressed(egui::Key::F),
+                        i.modifiers.shift && i.key_pressed(egui::Key::F),
+                        !i.modifiers.shift && i.key_pressed(egui::Key::F),
                         i.key_pressed(egui::Key::Backspace),
                     )
                 });
@@ -959,7 +967,7 @@ impl eframe::App for App {
                 } else if self.confirm_url.is_some() {
                     self.confirm_url = None;
                 } else if self.compose.is_some() {
-                    self.compose = None;
+                    // Compose owns Esc so dirty letters can confirm discard.
                 } else {
                     self.open_key = None;
                 }

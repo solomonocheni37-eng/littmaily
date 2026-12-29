@@ -17,6 +17,11 @@ pub const GLASS: Color32 = Color32::from_rgba_premultiplied(0x20, 0x21, 0x3C, 0x
 /// Rendered email sits on white paper, exactly like a browser, so the
 /// message's own (usually dark) CSS text stays readable on our dark chrome.
 pub const EMAIL_PAPER: Color32 = Color32::from_rgb(0xFF, 0xFF, 0xFF);
+/// Muted warm paper for stamp edges. Deliberately dimmer than PAPER so a
+/// column of sender stamps does not compete with unread text.
+pub const STAMP_PAPER: Color32 = Color32::from_rgb(0xCF, 0xC4, 0xAE);
+pub const PAPER_DIM: Color32 = Color32::from_rgb(0x9A, 0x91, 0x7D);
+pub const SLOT_SHADOW: Color32 = Color32::from_rgba_premultiplied(0x0B, 0x0C, 0x18, 0x66);
 
 pub fn apply(ctx: &Context) {
     let mut style = (*ctx.style()).clone();
@@ -250,7 +255,9 @@ pub fn rel_time(date: &Option<String>) -> String {
     match chrono::DateTime::parse_from_rfc2822(d) {
         Ok(dt) => {
             let s = (chrono::Utc::now() - dt.with_timezone(&chrono::Utc)).num_seconds();
-            if s < 60 {
+            if s < 0 {
+                dt.format("%b %d").to_string()
+            } else if s < 60 {
                 "now".into()
             } else if s < 3600 {
                 format!("{}m", s / 60)
@@ -262,7 +269,14 @@ pub fn rel_time(date: &Option<String>) -> String {
                 dt.format("%b %d").to_string()
             }
         }
-        Err(_) => d.chars().take(10).collect(),
+        Err(_) => {
+            let t = d.trim();
+            if t.len() < 6 || t.chars().all(|c| c.is_ascii_digit() || c == '-' || c == '+') {
+                String::new()
+            } else {
+                t.chars().take(10).collect()
+            }
+        }
     }
 }
 
@@ -333,4 +347,248 @@ pub fn identicon(seed: &str) -> egui::ColorImage {
         }
     }
     egui::ColorImage::from_rgba_unmultiplied([SIZE, SIZE], &rgba)
+}
+
+// ---------- postal material primitives ----------
+// Static painter work only: no time, no repaint requests, no allocations.
+// Calm and Lively share these shapes; only motion differs.
+
+/// Draw a perforated stamp edge and return the inner rect for caller content.
+/// `hole` is the color behind the stamp, used to fake perforation holes over
+/// glass, hover, open, and checked fills.
+pub fn stamp_frame(p: &egui::Painter, rect: egui::Rect, hole: Color32) -> egui::Rect {
+    p.rect_filled(rect, 3.0, STAMP_PAPER);
+    let inner = rect.shrink(3.0);
+    p.rect_filled(inner, 2.0, NIGHT);
+
+    let step = 6.0;
+    let dot = 1.05;
+    let mut x = rect.left() + 3.0;
+    while x <= rect.right() - 3.0 {
+        p.circle_filled(egui::pos2(x, rect.top() + 1.5), dot, hole);
+        p.circle_filled(egui::pos2(x, rect.bottom() - 1.5), dot, hole);
+        x += step;
+    }
+    let mut y = rect.top() + 9.0;
+    while y <= rect.bottom() - 9.0 {
+        p.circle_filled(egui::pos2(rect.left() + 1.5, y), dot, hole);
+        p.circle_filled(egui::pos2(rect.right() - 1.5, y), dot, hole);
+        y += step;
+    }
+
+    p.rect_stroke(
+        inner,
+        2.0,
+        Stroke::new(1.0_f32, SURFACE_HI),
+        egui::StrokeKind::Inside,
+    );
+    inner
+}
+
+/// Segmented airmail edge for unread mail. Caller owns the slot geometry.
+pub fn airmail_edge(p: &egui::Painter, rect: egui::Rect) {
+    let colors = [CORAL, PAPER_DIM, MINT, PAPER_DIM];
+    let mut y = rect.top();
+    let mut i = 0usize;
+    while y < rect.bottom() {
+        let h = 7.0_f32.min(rect.bottom() - y);
+        p.rect_filled(
+            egui::Rect::from_min_size(egui::pos2(rect.left(), y), egui::vec2(rect.width(), h)),
+            1.0,
+            colors[i % colors.len()],
+        );
+        y += h + 1.0;
+        i += 1;
+    }
+}
+
+/// Inset pigeonhole slot: fill, soft top shadow, optional hairline border.
+pub fn pigeonhole(
+    p: &egui::Painter,
+    rect: egui::Rect,
+    fill: Color32,
+    border: Option<Color32>,
+) {
+    if fill != Color32::TRANSPARENT {
+        p.rect_filled(rect, 8.0, fill);
+        p.line_segment(
+            [
+                egui::pos2(rect.left() + 8.0, rect.top() + 1.0),
+                egui::pos2(rect.right() - 8.0, rect.top() + 1.0),
+            ],
+            Stroke::new(1.0_f32, SLOT_SHADOW),
+        );
+    }
+    if let Some(border) = border {
+        p.rect_stroke(
+            rect,
+            8.0,
+            Stroke::new(1.0_f32, border),
+            egui::StrokeKind::Inside,
+        );
+    }
+}
+
+/// Small brass bar. Caller chooses orientation by passing the bar rect.
+pub fn brass_bar(p: &egui::Painter, rect: egui::Rect) {
+    p.rect_filled(rect, 1.5, GOLD);
+}
+
+/// Sidebar section label with brass tick and hairline rule.
+pub fn section_label(ui: &mut egui::Ui, text: &str) {
+    let (rect, _) = ui.allocate_exact_size(
+        egui::vec2(ui.available_width(), 16.0),
+        egui::Sense::hover(),
+    );
+    let p = ui.painter();
+    let font = FontId::proportional(10.0);
+    let text_w = p.layout_no_wrap(text.to_owned(), font.clone(), DIM).size().x;
+    p.text(
+        egui::pos2(rect.left(), rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        text,
+        font,
+        DIM,
+    );
+    let tick_x = rect.left() + text_w + 8.0;
+    if tick_x + 10.0 < rect.right() {
+        p.rect_filled(
+            egui::Rect::from_min_size(
+                egui::pos2(tick_x, rect.center().y - 2.0),
+                egui::vec2(3.0, 4.0),
+            ),
+            1.0,
+            GOLD,
+        );
+        p.line_segment(
+            [
+                egui::pos2(tick_x + 7.0, rect.center().y),
+                egui::pos2(rect.right(), rect.center().y),
+            ],
+            Stroke::new(1.0_f32, SURFACE),
+        );
+    }
+}
+
+/// Measured count pill anchored by its right-center point. Returns pill width.
+pub fn count_pill(
+    p: &egui::Painter,
+    right_center: Pos2,
+    text: &str,
+    fill: Color32,
+    fg: Color32,
+) -> f32 {
+    let font = FontId::proportional(10.5);
+    let text_w = p.layout_no_wrap(text.to_owned(), font.clone(), fg).size().x;
+    let w = (text_w + 12.0).max(22.0);
+    let rect = egui::Rect::from_min_size(
+        egui::pos2(right_center.x - w, right_center.y - 8.0),
+        egui::vec2(w, 16.0),
+    );
+    p.rect_filled(rect, 8.0, fill);
+    p.text(rect.center(), egui::Align2::CENTER_CENTER, text, font, fg);
+    w
+}
+
+/// Concentric postmark ring for live or completed state.
+pub fn postmark_ring(p: &egui::Painter, center: Pos2, radius: f32, color: Color32) {
+    p.circle_stroke(center, radius, Stroke::new(1.2_f32, color));
+    p.circle_stroke(center, radius * 0.68, Stroke::new(1.0_f32, color));
+}
+
+/// Minimal envelope glyph: box plus flap lines.
+pub fn envelope_glyph(p: &egui::Painter, rect: egui::Rect, color: Color32) {
+    let stroke = Stroke::new(1.3_f32, color);
+    p.rect_stroke(rect, 2.0, stroke, egui::StrokeKind::Inside);
+    p.line_segment(
+        [
+            rect.left_top() + egui::vec2(1.0, 1.0),
+            rect.center() + egui::vec2(0.0, 1.0),
+        ],
+        stroke,
+    );
+    p.line_segment(
+        [
+            rect.right_top() + egui::vec2(-1.0, 1.0),
+            rect.center() + egui::vec2(0.0, 1.0),
+        ],
+        stroke,
+    );
+}
+
+/// Picked-mail check badge, drawn over a stamp corner.
+pub fn check_badge(p: &egui::Painter, center: Pos2) {
+    p.circle_filled(center, 7.0, MINT);
+    p.circle_stroke(center, 7.0, Stroke::new(1.0_f32, NIGHT));
+    let stroke = Stroke::new(1.6_f32, NIGHT);
+    p.line_segment(
+        [center + egui::vec2(-3.0, 0.0), center + egui::vec2(-1.0, 2.5)],
+        stroke,
+    );
+    p.line_segment(
+        [center + egui::vec2(-1.0, 2.5), center + egui::vec2(3.5, -2.5)],
+        stroke,
+    );
+}
+
+
+
+/// Human mailbox label. Raw IMAP names stay untouched for core commands.
+pub fn mailbox_display(name: &str) -> String {
+    match name {
+        "__STARRED__" => return "Starred".to_string(),
+        "__ARCHIVE__" => return "Archive".to_string(),
+        "__SPAM__" => return "Spam".to_string(),
+        _ => {}
+    }
+    let trimmed = name.trim();
+    let leaf = trimmed.rsplit('/').next().unwrap_or(trimmed).trim();
+    let leaf_lower = leaf.to_lowercase();
+    let tail = leaf_lower.rsplit('.').next().unwrap_or(&leaf_lower);
+    let display = match leaf_lower.as_str() {
+        "sent mail" | "sent items" => "Sent",
+        "all mail" => "All Mail",
+        "deleted items" => "Trash",
+        "junk e-mail" | "junk email" => "Spam",
+        "[gmail]" | "gmail" => "Gmail",
+        _ => match tail {
+            "inbox" => "Inbox",
+            "sent" => "Sent",
+            "drafts" | "draft" => "Drafts",
+            "important" => "Important",
+            "spam" | "junk" => "Spam",
+            "starred" | "flagged" => "Starred",
+            "trash" | "deleted" => "Trash",
+            "archive" => "Archive",
+            _ => {
+                if leaf.is_empty() {
+                    trimmed
+                } else {
+                    leaf
+                }
+            }
+        },
+    };
+    display.to_string()
+}
+
+/// IMAP container mailboxes such as [Gmail] are often marked NoSelect.
+pub fn mailbox_is_noselect(attributes: &str) -> bool {
+    attributes.to_lowercase().contains("noselect")
+}
+
+/// Sidebar ordering by display identity, custom folders last.
+pub fn mailbox_rank(name: &str) -> u8 {
+    match mailbox_display(name).as_str() {
+        "Inbox" => 0,
+        "Sent" => 1,
+        "Drafts" => 2,
+        "Important" => 3,
+        "Starred" => 4,
+        "All Mail" => 5,
+        "Archive" => 6,
+        "Spam" => 7,
+        "Trash" => 8,
+        _ => 9,
+    }
 }
