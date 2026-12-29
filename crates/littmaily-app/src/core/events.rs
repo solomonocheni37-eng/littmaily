@@ -98,6 +98,12 @@ pub enum Cmd {
         limit: i64,
         reset: bool,
     },
+    Search {
+        account: String,
+        mailbox: String,
+        query: String,
+        limit: usize,
+    },
     Open {
         account: String,
         mailbox: String,
@@ -200,6 +206,13 @@ pub enum Ev {
     SyncStatus {
         account: String,
         connected: bool,
+    },
+    SearchResults {
+        account: String,
+        mailbox: String,
+        query: String,
+        total: usize,
+        rows: Vec<Message>,
     },
     Synced(u32),
     SendQueued(i64),

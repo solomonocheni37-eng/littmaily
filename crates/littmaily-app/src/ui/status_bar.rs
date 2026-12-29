@@ -130,27 +130,34 @@ impl App {
                             );
                             let r = ui.add(
                                 egui::TextEdit::singleline(&mut self.search)
-                                    .hint_text("Filter  ·  Ctrl+K")
+                                    .hint_text("Filter · Enter = server")
                                     .frame(false)
                                     .desired_width(190.0),
-                            );
+                            )
+                            .on_hover_text("Enter searches the server in this mailbox");
                             if self.focus_search {
                                 r.request_focus();
                                 self.focus_search = false;
                             }
+                            if (r.has_focus() || r.lost_focus())
+                                && ui.ctx().input(|i| i.key_pressed(egui::Key::Enter))
+                            {
+                                self.search_server();
+                                self.focus_search = true;
+                            }
                             if r.has_focus()
                                 && ui.ctx().input(|i| i.key_pressed(egui::Key::Escape))
                             {
-                                if self.search.is_empty() {
+                                if self.search.is_empty() && self.server_query.is_none() && !self.searching {
                                     r.surrender_focus();
                                 } else {
-                                    self.search.clear();
+                                    self.clear_search();
                                 }
                             }
                             if !self.search.trim().is_empty() {
                                 if !self.drafts_mode {
                                     ui.label(
-                                        egui::RichText::new(format!("{}", self.rows().len()))
+                                        egui::RichText::new(if self.searching { "...".to_string() } else { format!("{}", self.rows().len()) })
                                             .size(11.0)
                                             .strong()
                                             .color(theme::MINT),
@@ -171,7 +178,7 @@ impl App {
                                     .on_hover_text("Clear filter (Esc)")
                                     .clicked()
                                 {
-                                    self.search.clear();
+                                    self.clear_search();
                                     self.focus_search = true;
                                 }
                             }

@@ -481,6 +481,39 @@ pub async fn fetch_headers(
 
 /// Same as `fetch_headers`, but assumes the mailbox is already open.
 /// Re-SELECTing a selected mailbox forces a full server re-scan.
+/// Build an IMAP TEXT search criterion (headers and body, RFC 3501).
+/// Escapes backslash and quote for the quoted string, flattens CR/LF.
+pub fn search_criteria(query: &str) -> String {
+    let mut escaped = String::with_capacity(query.len() + 8);
+    for ch in query.trim().chars() {
+        match ch {
+            '\\' => escaped.push_str("\\\\"),
+            '"' => escaped.push_str("\\\""),
+            '\r' | '\n' => escaped.push(' '),
+            _ => escaped.push(ch),
+        }
+    }
+    format!("TEXT \"{escaped}\"")
+}
+
+/// Search the currently open mailbox. Returns total matches and the
+/// newest UIDs first, capped at limit.
+pub async fn search_uids(
+    session: &mut async_imap::Session<ImapStream>,
+    query: &str,
+    limit: usize,
+) -> ImapResult<(usize, Vec<u32>)> {
+    let mut uids: Vec<u32> = session
+        .uid_search(search_criteria(query))
+        .await?
+        .into_iter()
+        .collect();
+    let total = uids.len();
+    uids.sort_unstable_by(|a, b| b.cmp(a));
+    uids.truncate(limit);
+    Ok((total, uids))
+}
+
 pub async fn fetch_headers_inner(
     session: &mut async_imap::Session<ImapStream>,
     start_uid: u32,
@@ -491,12 +524,35 @@ pub async fn fetch_headers_inner(
         (s, 0) => format!("{}:*", s),
         (s, e) => format!("{}:{}", s, e),
     };
+    fetch_headers_set(session, &range).await
+}
 
+/// Same as `fetch_headers_inner`, but for an arbitrary UID set (search hits).
+/// Assumes the mailbox is already open.
+pub async fn fetch_headers_uids(
+    session: &mut async_imap::Session<ImapStream>,
+    uids: &[u32],
+) -> ImapResult<Vec<MessageHeader>> {
+    if uids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let set = uids
+        .iter()
+        .map(|u| u.to_string())
+        .collect::<Vec<_>>()
+        .join(",");
+    fetch_headers_set(session, &set).await
+}
+
+async fn fetch_headers_set(
+    session: &mut async_imap::Session<ImapStream>,
+    set: &str,
+) -> ImapResult<Vec<MessageHeader>> {
     // CRITICAL: Use BODY.PEEK to avoid implicitly setting the \Seen flag on the server.
     // Added BODY.PEEK[HEADER.FIELDS (REFERENCES)] to grab the thread chain without downloading the full body.
     let mut stream = session
         .uid_fetch(
-            range,
+            set.to_string(),
             "(UID ENVELOPE FLAGS RFC822.SIZE BODYSTRUCTURE BODY.PEEK[HEADER.FIELDS (REFERENCES)])",
         )
         .await?;
@@ -1017,4 +1073,27 @@ async fn resolve(host: &str, port: u16) -> std::io::Result<Vec<std::net::SocketA
     tracing::info!("imap: dns {}ms via {via} ({} addrs)", t.elapsed().as_millis(), addrs.len());
     cache.lock().unwrap().insert(key, (std::time::Instant::now(), addrs.clone()));
     Ok(addrs)
+}
+
+#[cfg(test)]
+mod search_criteria_tests {
+    use super::search_criteria;
+
+    #[test]
+    fn plain_query() {
+        assert_eq!(search_criteria("hello"), "TEXT \"hello\"");
+    }
+
+    #[test]
+    fn escapes_quote_backslash_newline() {
+        assert_eq!(
+            search_criteria("a \"b\" \\ c\nd"),
+            "TEXT \"a \\\"b\\\" \\\\ c d\""
+        );
+    }
+
+    #[test]
+    fn trims_padding() {
+        assert_eq!(search_criteria("  padded  "), "TEXT \"padded\"");
+    }
 }

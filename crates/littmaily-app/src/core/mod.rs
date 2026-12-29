@@ -233,6 +233,14 @@ async fn handle(
         } => {
             backfill(&pool, &ui, &ctx, account, mailbox, before_uid, limit).await;
         }
+        Cmd::Search {
+            account,
+            mailbox,
+            query,
+            limit,
+        } => {
+            search_server(&pool, &ui, &ctx, account, mailbox, query, limit).await;
+        }
         Cmd::SyncNow { account, mailbox } => sync_now(&pool, &ui, &ctx, account, mailbox).await,
         Cmd::Send {
             account,
@@ -602,6 +610,114 @@ async fn sync_now(
             emit(ui, ctx, Ev::Error("Sync timed out. Retry.".into()));
         }
     }
+}
+
+async fn search_server(
+    pool: &sqlx::SqlitePool,
+    ui: &std::sync::mpsc::Sender<Ev>,
+    ctx: &egui::Context,
+    acc_id: String,
+    mailbox: String,
+    query: String,
+    limit: usize,
+) {
+    if mailbox.starts_with("__") {
+        emit(ui, ctx, Ev::Error("Server search needs a real mailbox.".into()));
+        return;
+    }
+    let Some(acc) = account(pool, &acc_id).await else {
+        emit(ui, ctx, Ev::Error("Account not found".into()));
+        return;
+    };
+    let mut lease = match lease(&lanes().bulk, &acc).await {
+        Ok(l) => l,
+        Err(e) => {
+            emit(ui, ctx, Ev::Error(format!("IMAP: {e}")));
+            return;
+        }
+    };
+    if let Err(e) = crate::core::pool::ensure(&mut lease, &mailbox, false).await {
+        emit(ui, ctx, Ev::Error(format!("Search failed: {e}")));
+        return;
+    }
+    let (total, uids) = match tokio::time::timeout(
+        tokio::time::Duration::from_secs(60),
+        email_core::search_uids(lease.sess(), &query, limit),
+    )
+    .await
+    {
+        Ok(Ok(v)) => v,
+        Ok(Err(e)) => {
+            lease.mark_broken();
+            emit(ui, ctx, Ev::Error(format!("Search failed: {e}")));
+            return;
+        }
+        Err(_) => {
+            lease.mark_broken();
+            emit(ui, ctx, Ev::Error("Search timed out.".into()));
+            return;
+        }
+    };
+    let headers = match tokio::time::timeout(
+        NET_TIMEOUT,
+        email_core::fetch_headers_uids(lease.sess(), &uids),
+    )
+    .await
+    {
+        Ok(Ok(v)) => v,
+        Ok(Err(e)) => {
+            lease.mark_broken();
+            emit(ui, ctx, Ev::Error(format!("Search fetch failed: {e}")));
+            return;
+        }
+        Err(_) => {
+            lease.mark_broken();
+            emit(ui, ctx, Ev::Error("Search fetch timed out.".into()));
+            return;
+        }
+    };
+    for h in &headers {
+        workers::insert_header(pool, &acc_id, &mailbox, h).await;
+    }
+    let rows = if headers.is_empty() {
+        Vec::new()
+    } else {
+        let placeholders = std::iter::repeat("?")
+            .take(headers.len())
+            .collect::<Vec<_>>()
+            .join(",");
+        let sql = format!(
+            "SELECT id, account_id, mailbox_name, uid, subject, sender, date, date_timestamp, flags, size, has_attachments, snippet, blob_hash, attachment_names, message_id, in_reply_to, references_json, thread_id, thread_subject, NULL AS thread_count FROM messages WHERE account_id = ? AND mailbox_name = ? AND uid IN ({placeholders}) ORDER BY date_timestamp DESC, uid DESC"
+        );
+        let mut q = sqlx::query_as::<_, storage::models::Message>(&sql)
+            .bind(&acc_id)
+            .bind(&mailbox);
+        for h in &headers {
+            q = q.bind(h.uid as i32);
+        }
+        match q.fetch_all(pool).await {
+            Ok(r) => r,
+            Err(e) => {
+                emit(
+                    ui,
+                    ctx,
+                    Ev::Error(format!("Search results load failed: {e}")),
+                );
+                return;
+            }
+        }
+    };
+    emit(
+        ui,
+        ctx,
+        Ev::SearchResults {
+            account: acc_id,
+            mailbox,
+            query,
+            total,
+            rows,
+        },
+    );
 }
 
 async fn backfill(

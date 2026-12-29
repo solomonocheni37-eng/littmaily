@@ -61,7 +61,17 @@ fn list_empty_state(ui: &mut egui::Ui, title: &str, subtitle: &str) {
 
 impl App {
     pub(crate) fn rows(&self) -> Vec<usize> {
-        let q = self.search.to_lowercase();
+        let trimmed = self.search.trim();
+        let server_mode = !trimmed.is_empty()
+            && self
+                .server_query
+                .as_deref()
+                .is_some_and(|sq| sq.eq_ignore_ascii_case(trimmed));
+        let q = if server_mode {
+            String::new()
+        } else {
+            self.search.to_lowercase()
+        };
         let mut v: Vec<usize> = self
             .messages
             .iter()
@@ -606,6 +616,69 @@ impl App {
             ui.add_space(8.0);
             ui.separator();
             ui.add_space(8.0);
+            let banner_text = if let Some(sq) = self.server_query.clone() {
+                let shown_q = if sq.chars().count() > 28 {
+                    format!("{}…", sq.chars().take(27).collect::<String>())
+                } else {
+                    sq
+                };
+                Some(format!(
+                    "Server results for \"{shown_q}\" · {} of {}",
+                    self.messages.len(),
+                    self.server_total
+                ))
+            } else if self.searching {
+                Some(format!(
+                    "Searching server for \"{}\"…",
+                    self.search_pending
+                        .clone()
+                        .unwrap_or_else(|| self.search.trim().to_string())
+                ))
+            } else {
+                None
+            };
+            if !self.drafts_mode {
+                if let Some(text) = banner_text {
+                    egui::Frame::new()
+                        .fill(theme::PANEL)
+                        .corner_radius(10.0)
+                        .inner_margin(egui::Margin::symmetric(10, 8))
+                        .stroke(egui::Stroke::new(1.0_f32, theme::SURFACE_HI))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                let (bar, _) = ui.allocate_exact_size(
+                                    egui::vec2(4.0, 28.0),
+                                    egui::Sense::hover(),
+                                );
+                                ui.painter().rect_filled(bar, 2.0, theme::MINT);
+                                ui.label(
+                                    egui::RichText::new(text)
+                                        .size(12.5)
+                                        .strong()
+                                        .color(theme::PAPER),
+                                );
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if list_button(
+                                            ui,
+                                            "Clear",
+                                            theme::SURFACE,
+                                            theme::MUTED,
+                                            false,
+                                        )
+                                        .clicked()
+                                        {
+                                            self.clear_search();
+                                            self.focus_search = true;
+                                        }
+                                    },
+                                );
+                            });
+                        });
+                    ui.add_space(8.0);
+                }
+            }
             if !self.drafts_mode && !self.picked.is_empty() {
             egui::Frame::new()
                 .fill(theme::PANEL)
@@ -761,7 +834,21 @@ impl App {
 
             let rows = self.rows();
             if rows.is_empty() {
-                let (title, subtitle) = if self.loading {
+                let (title, subtitle) = if self.searching {
+            (
+                "Searching server…".to_string(),
+                format!("Looking for \"{}\" in this mailbox", self.search.trim()),
+            )
+        } else if self.server_query.is_some() && !self.search.trim().is_empty() {
+            (
+                "No server matches".to_string(),
+                if self.unread_only {
+                    "Server matches are hidden by unread-only".to_string()
+                } else {
+                    format!("The server found nothing for \"{}\"", self.search.trim())
+                },
+            )
+        } else if self.loading {
             (
                 "Loading letters…".to_string(),
                 "Fetching the latest mail".to_string(),
@@ -786,8 +873,33 @@ impl App {
         if !self.loading && !self.search.trim().is_empty() {
             ui.add_space(10.0);
             ui.vertical_centered(|ui| {
-                if list_button(ui, "Clear filter", theme::MINT, theme::NIGHT, true).clicked() {
-                    self.search.clear();
+                let q = self.search.trim().to_string();
+                let already = self
+                    .server_query
+                    .as_deref()
+                    .is_some_and(|sq| sq.eq_ignore_ascii_case(&q));
+                if !already {
+                    let shown_q = if q.chars().count() > 24 {
+                        format!("{}…", q.chars().take(23).collect::<String>())
+                    } else {
+                        q.clone()
+                    };
+                    let label = format!("Search server for \"{shown_q}\"");
+                    if list_button(ui, &label, theme::MINT, theme::NIGHT, true).clicked() {
+                        self.search_server();
+                    }
+                    ui.add_space(8.0);
+                }
+                if list_button(
+                    ui,
+                    "Clear filter",
+                    if already { theme::MINT } else { theme::SURFACE_HI },
+                    if already { theme::NIGHT } else { theme::PAPER },
+                    already,
+                )
+                .clicked()
+                {
+                    self.clear_search();
                     self.focus_search = true;
                 }
             });
@@ -799,7 +911,7 @@ impl App {
                 }
             });
         }
-                if !self.loading && self.selected.is_some() && !self.mailbox.starts_with("__") {
+                if !self.loading && self.search.trim().is_empty() && self.selected.is_some() && !self.mailbox.starts_with("__") {
                     ui.add_space(10.0);
                     ui.vertical_centered(|ui| {
                         if list_button(

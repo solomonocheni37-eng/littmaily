@@ -69,6 +69,10 @@ pub struct App {
     pub(crate) body: BodyState,
     pub(crate) search: String,
     pub(crate) focus_search: bool,
+    pub(crate) searching: bool,
+    pub(crate) search_pending: Option<String>,
+    pub(crate) server_query: Option<String>,
+    pub(crate) server_total: usize,
     pub(crate) unread_only: bool,
     pub(crate) oldest_first: bool,
     pub(crate) picked: HashSet<i64>,
@@ -169,6 +173,10 @@ impl App {
             body: BodyState::Loading,
             search: String::new(),
             focus_search: false,
+            searching: false,
+            search_pending: None,
+            server_query: None,
+            server_total: 0,
             unread_only: false,
             oldest_first: false,
             picked: HashSet::new(),
@@ -262,6 +270,10 @@ impl App {
         self.picked.clear();
         self.snippet_asked.clear();
         self.row_rects.clear();
+    self.searching = false;
+        self.search_pending = None;
+        self.server_query = None;
+        self.server_total = 0;
     }
 
     pub(crate) fn select_account(&mut self, id: String) {
@@ -282,6 +294,10 @@ impl App {
 
     pub(crate) fn open_drafts(&mut self) {
         self.drafts_mode = true;
+        self.searching = false;
+        self.search_pending = None;
+        self.server_query = None;
+        self.server_total = 0;
         self.open_key = None;
         self.picked.clear();
         if let Some(a) = self.selected.clone() {
@@ -303,6 +319,8 @@ impl App {
     }
 
     pub(crate) fn sync_now(&mut self) {
+        self.server_query = None;
+        self.server_total = 0;
         if let Some(a) = self.selected.clone() {
             if self.mailbox.starts_with("__") {
                 self.load_page(true);
@@ -317,6 +335,8 @@ impl App {
     }
 
     pub(crate) fn backfill(&mut self) {
+        self.server_query = None;
+        self.server_total = 0;
         if let (Some(a), Some(last)) = (self.selected.clone(), self.messages.last().cloned()) {
             self.loading = true;
             self.core.send(Cmd::Backfill {
@@ -325,6 +345,47 @@ impl App {
                 before_uid: last.uid,
                 limit: 50,
             });
+        }
+    }
+
+    pub(crate) fn search_server(&mut self) {
+        let q = self.search.trim().to_string();
+        if q.is_empty() || self.searching || self.drafts_mode {
+            return;
+        }
+        if self.mailbox.starts_with("__") {
+            self.toasts.push(
+                format!("Select a real mailbox to search the server"),
+                timing::LIVELY_SPRING * 6,
+                None,
+            );
+            return;
+        }
+        let Some(a) = self.selected.clone() else {
+            return;
+        };
+        self.searching = true;
+        self.loading = true;
+        self.search_pending = Some(q.clone());
+        self.core.send(Cmd::Search {
+            account: a,
+            mailbox: self.mailbox.clone(),
+            query: q,
+            limit: 100,
+        });
+    }
+
+    pub(crate) fn clear_search(&mut self) {
+        self.search.clear();
+        if self.searching {
+            self.searching = false;
+            self.search_pending = None;
+            self.loading = false;
+        }
+        if self.server_query.take().is_some() {
+            self.server_total = 0;
+            self.picked.clear();
+            self.load_page(true);
         }
     }
 
@@ -635,6 +696,41 @@ impl App {
                         }
                     }
                 }
+                                Ev::SearchResults {
+                    account,
+                    mailbox,
+                    query,
+                    total,
+                    rows,
+                } => {
+                    let current = self.search_pending.as_deref() == Some(query.as_str())
+                        && Some(&account) == self.selected.as_ref()
+                        && mailbox == self.mailbox;
+                    if current {
+                        let shown = rows.len();
+                        self.messages = rows;
+                        self.focus = 0;
+                        self.scroll_focus = true;
+                        self.picked.clear();
+                        self.snippet_asked.clear();
+                        self.row_rects.clear();
+                        self.has_more = false;
+                        self.cursor = None;
+                        self.server_query = Some(query);
+                        self.server_total = total;
+                        self.search_pending = None;
+                        self.searching = false;
+                        self.loading = false;
+                        let msg = if total > shown {
+                            format!("Showing newest {shown} of {total} server matches")
+                        } else if total == 1 {
+                            format!("1 server match")
+                        } else {
+                            format!("{total} server matches")
+                        };
+                        self.toasts.push(msg, timing::LIVELY_SPRING * 6, None);
+                    }
+                }
                 Ev::SyncStatus { account, connected } => {
                     self.sync.insert(account, connected);
                 }
@@ -740,6 +836,8 @@ impl App {
                 Ev::Fatal(e) => self.fatal = Some(e),
                 Ev::Error(e) => {
                     self.loading = false;
+                    self.searching = false;
+                    self.search_pending = None;
                     self.toasts
                         .push(format!("Error: {e}"), timing::UNDO_WINDOW, None);
                 }
