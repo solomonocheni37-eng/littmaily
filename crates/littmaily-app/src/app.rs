@@ -35,6 +35,34 @@ struct Pending {
     action: MailAction,
 }
 
+pub(crate) struct SetupForm {
+    pub(crate) email: String,
+    pub(crate) password: String,
+    pub(crate) show_password: bool,
+    pub(crate) imap_host: String,
+    pub(crate) imap_port: String,
+    pub(crate) smtp_host: String,
+    pub(crate) smtp_port: String,
+    pub(crate) busy: bool,
+    pub(crate) status: Option<String>,
+}
+
+impl SetupForm {
+    pub(crate) fn new() -> Self {
+        Self {
+            email: String::new(),
+            password: String::new(),
+            show_password: false,
+            imap_host: String::new(),
+            imap_port: "993".into(),
+            smtp_host: String::new(),
+            smtp_port: "465".into(),
+            busy: false,
+            status: None,
+        }
+    }
+}
+
 pub struct App {
     pub plan: PowerPlan,
     pub power: PowerState,
@@ -105,6 +133,7 @@ pub struct App {
     pub(crate) preview: HashSet<String>,
     pub(crate) sync: HashMap<String, bool>,
     pub(crate) confirm_url: Option<String>,
+    pub(crate) setup: Option<SetupForm>,
     pub(crate) core_ready: bool,
     pub(crate) fatal: Option<String>,
 }
@@ -209,6 +238,7 @@ impl App {
             preview: HashSet::new(),
             sync: HashMap::new(),
             confirm_url: None,
+            setup: None,
             core_ready: false,
             fatal: None,
         }
@@ -557,6 +587,8 @@ impl App {
                     self.core_ready = true;
                     if let Some(a) = self.accounts.first().cloned() {
                         self.select_account(a.id);
+                    } else if self.setup.is_none() {
+                        self.setup = Some(SetupForm::new());
                     }
                 }
                 Ev::Accounts(a) => self.accounts = a,
@@ -833,6 +865,51 @@ impl App {
                     );
                     self.layout_cache = None;
                 }
+                Ev::Discovered {
+                    email,
+                    imap_host,
+                    imap_port,
+                    smtp_host,
+                    smtp_port,
+                } => {
+                    if let Some(f) = &mut self.setup {
+                        if f.email.trim().eq_ignore_ascii_case(&email) {
+                            f.imap_host = imap_host;
+                            f.imap_port = imap_port.to_string();
+                            f.smtp_host = smtp_host;
+                            f.smtp_port = smtp_port.to_string();
+                            f.status =
+                                Some("Servers found. Check them, then Connect.".into());
+                        }
+                        f.busy = false;
+                    }
+                }
+                Ev::AccountAdded(acc) => {
+                    self.setup = None;
+                    if !self.accounts.iter().any(|a| a.id == acc.id) {
+                        self.accounts.push(acc.clone());
+                    }
+                    let id = acc.id.clone();
+                    self.select_account(id.clone());
+                    self.core.send(Cmd::SyncNow {
+                        account: id,
+                        mailbox: "INBOX".into(),
+                    });
+                    self.toasts.push(
+                        format!("{} added, syncing", acc.email),
+                        timing::UNDO_WINDOW,
+                        None,
+                    );
+                }
+                Ev::SetupError(e) => {
+                    if let Some(f) = &mut self.setup {
+                        f.busy = false;
+                        f.status = Some(e);
+                    } else {
+                        self.toasts
+                            .push(format!("Setup: {e}"), timing::UNDO_WINDOW, None);
+                    }
+                }
                 Ev::Fatal(e) => self.fatal = Some(e),
                 Ev::Error(e) => {
                     self.loading = false;
@@ -959,7 +1036,7 @@ impl eframe::App for App {
             self.focus_search = true;
         }
 
-        if !typing {
+        if !typing && self.setup.is_none() {
             let (down, up, open, esc, arch, del, star, unread, comp, rep, fwd, foc, back) = ctx
                 .input(|i| {
                     (
@@ -1064,6 +1141,8 @@ impl eframe::App for App {
                     self.read_mode = false;
                 } else if self.confirm_url.is_some() {
                     self.confirm_url = None;
+                } else if self.setup.is_some() {
+                    // Setup owns Esc so it can cancel without touching mail.
                 } else if self.compose.is_some() {
                     // Compose owns Esc so dirty letters can confirm discard.
                 } else {
@@ -1158,6 +1237,7 @@ impl eframe::App for App {
         self.draw_list(ctx, now);
         self.draw_reader(ctx, now);
         self.draw_compose(ctx);
+        self.draw_setup(ctx, screen);
         self.draw_overlays(ctx, policy, now, screen);
 
         self.governor.maybe(self.fx.next_deadline());

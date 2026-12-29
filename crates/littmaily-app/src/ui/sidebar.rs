@@ -335,6 +335,18 @@ impl App {
                                 self.select_account(acc.id.clone());
                             }
                         }
+                        if mailbox_slot(
+                            ui,
+                            ui.id().with("add-account"),
+                            "+ Add account",
+                            "Add account",
+                            self.setup.is_some(),
+                            SlotMarker::Inbox,
+                            0,
+                        ) && self.setup.is_none()
+                        {
+                            self.setup = Some(crate::app::SetupForm::new());
+                        }
                         ui.add_space(10.0);
                         theme::section_label(ui, "MAILBOXES");
                         let has_gmail_children = self

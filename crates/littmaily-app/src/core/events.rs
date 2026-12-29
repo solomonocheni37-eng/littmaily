@@ -164,6 +164,17 @@ pub enum Cmd {
     Avatar(String),
     AvatarService(String),
     LoadImages(Vec<String>),
+    Discover {
+        email: String,
+    },
+    AddAccount {
+        email: String,
+        password: String,
+        imap_host: String,
+        imap_port: u16,
+        smtp_host: String,
+        smtp_port: u16,
+    },
 }
 
 pub enum Ev {
@@ -248,6 +259,15 @@ pub enum Ev {
         rgba: Vec<u8>,
     },
     AvatarFailed(String),
+    Discovered {
+        email: String,
+        imap_host: String,
+        imap_port: u16,
+        smtp_host: String,
+        smtp_port: u16,
+    },
+    AccountAdded(Account),
+    SetupError(String),
     Fatal(String),
     Error(String),
     Info(String),

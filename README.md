@@ -87,13 +87,14 @@ cargo test --workspace
 cargo test -p littmaily-app
 ```
 
-Account setup and settings UI are still being completed; see Roadmap.
+Settings and account management UI are still being completed; see Roadmap.
 
 ## Shortcuts
 
 | Key | Action |
 |---|---|
 | Ctrl+K | Focus mail filter |
+| Enter (in filter) | Search server in current mailbox |
 | Esc | Clear filter, then unfocus |
 | c | Compose |
 | Ctrl+Enter | Send (in compose) |
@@ -106,8 +107,7 @@ Account setup and settings UI are still being completed; see Roadmap.
 
 ## Roadmap
 
-- Server-side search (current filter is local, over loaded mail)
-- Settings, account setup, and account management UI
+- Settings and account management UI
 - Outbox and action completion hardening
 - Draft Cc/Bcc and attachment persistence
 - Recipient autocomplete

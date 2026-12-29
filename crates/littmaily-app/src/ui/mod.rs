@@ -4,6 +4,7 @@ pub mod compose;
 pub mod inbox;
 pub mod overlays;
 pub mod reader;
+pub mod setup;
 pub mod sidebar;
 pub mod status_bar;
 pub mod toasts;

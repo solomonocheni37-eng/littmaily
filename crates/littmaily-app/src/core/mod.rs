@@ -501,6 +501,145 @@ async fn handle(
                 }
             }
         }
+        Cmd::Discover { email } => {
+            let email = email.trim().to_lowercase();
+            match email_core::discovery::discover_provider(&email).await {
+                Ok(cfg) => emit(
+                    &ui,
+                    &ctx,
+                    Ev::Discovered {
+                        email,
+                        imap_host: cfg.imap.host,
+                        imap_port: cfg.imap.port,
+                        smtp_host: cfg.smtp.host,
+                        smtp_port: cfg.smtp.port,
+                    },
+                ),
+                Err(e) => emit(
+                    &ui,
+                    &ctx,
+                    Ev::SetupError(format!(
+                        "Discovery failed: {e}. Enter the servers manually."
+                    )),
+                ),
+            }
+        }
+        Cmd::AddAccount {
+            email,
+            password,
+            imap_host,
+            imap_port,
+            smtp_host,
+            smtp_port,
+        } => {
+            let email = email.trim().to_lowercase();
+            let imap_host = imap_host.trim().to_string();
+            let smtp_host = smtp_host.trim().to_string();
+            let provider = email.split('@').nth(1).unwrap_or("").to_string();
+            let existing = AccountRepository::new(&pool).get_by_email(&email).await;
+            if provider.is_empty() || imap_host.is_empty() || smtp_host.is_empty() {
+                emit(
+                    &ui,
+                    &ctx,
+                    Ev::SetupError("Email and both server hosts are required.".into()),
+                );
+            } else if matches!(existing, Ok(Some(_))) {
+                emit(
+                    &ui,
+                    &ctx,
+                    Ev::SetupError(format!("{email} is already added.")),
+                );
+            } else {
+                // Test a real IMAP login before anything is saved.
+                let test = tokio::time::timeout(std::time::Duration::from_secs(25), async {
+                    let mut sess =
+                        email_core::connect_imap(&imap_host, imap_port, &email, &password)
+                            .await
+                            .map_err(|e| e.to_string())?;
+                    email_core::list_mailboxes(&mut sess)
+                        .await
+                        .map_err(|e| e.to_string())
+                })
+                .await;
+                match test {
+                    Err(_) => emit(
+                        &ui,
+                        &ctx,
+                        Ev::SetupError(format!(
+                            "Timed out connecting to {imap_host}:{imap_port}. Check the host and port."
+                        )),
+                    ),
+                    Ok(Err(e)) => emit(
+                        &ui,
+                        &ctx,
+                        Ev::SetupError(format!("IMAP login failed: {e}")),
+                    ),
+                    Ok(Ok(_boxes)) => {
+                        let created = AccountRepository::new(&pool)
+                            .create(
+                                &email,
+                                &provider,
+                                &imap_host,
+                                imap_port,
+                                &smtp_host,
+                                smtp_port,
+                                "password",
+                                None,
+                                None,
+                                None,
+                            )
+                            .await;
+                        match created {
+                            Err(e) => emit(
+                                &ui,
+                                &ctx,
+                                Ev::SetupError(format!("Could not save account: {e}")),
+                            ),
+                            Ok(acc) => {
+                                let id = acc.id.clone();
+                                let pw = password.clone();
+                                let stored = tokio::task::spawn_blocking(move || {
+                                    session::set_password(&id, "imap", &pw)?;
+                                    session::set_password(&id, "smtp", &pw)
+                                })
+                                .await;
+                                match stored {
+                                    Ok(Ok(())) => {
+                                        emit(&ui, &ctx, Ev::AccountAdded(acc));
+                                    }
+                                    Ok(Err(e)) => {
+                                        let _ = AccountRepository::new(&pool)
+                                            .delete(&acc.id)
+                                            .await;
+                                        session::delete_password(&acc.id, "imap");
+                                        session::delete_password(&acc.id, "smtp");
+                                        emit(
+                                            &ui,
+                                            &ctx,
+                                            Ev::SetupError(format!(
+                                                "Could not store password in keyring: {e}"
+                                            )),
+                                        );
+                                    }
+                                    Err(e) => {
+                                        let _ = AccountRepository::new(&pool)
+                                            .delete(&acc.id)
+                                            .await;
+                                        session::delete_password(&acc.id, "imap");
+                                        session::delete_password(&acc.id, "smtp");
+                                        emit(
+                                            &ui,
+                                            &ctx,
+                                            Ev::SetupError(format!("Keyring task failed: {e}")),
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
     let _ = map;
 }
