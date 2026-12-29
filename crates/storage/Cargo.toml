@@ -2,6 +2,8 @@
 name = "storage"
 version = "0.1.0"
 edition = "2024"
+license = "BUSL-1.1"
+description = "Local storage layer for Littmaily."
 
 [dependencies]
 sqlx = { version = "0.8", features = ["runtime-tokio", "sqlite", "macros"] }
