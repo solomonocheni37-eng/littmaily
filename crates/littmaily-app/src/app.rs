@@ -15,9 +15,9 @@ use crate::render::{
     layout::{self as rl, ImageInfo},
 };
 use crate::theme;
-use crate::ui::toasts::{self, Toasts};
 use crate::ui::compose::Compose;
 use crate::ui::inbox::{add_flag, del_flag, is_starred, is_unread};
+use crate::ui::toasts::{self, Toasts};
 use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 use storage::models::{Account, Mailbox, Message};
@@ -134,6 +134,8 @@ pub struct App {
     pub(crate) sync: HashMap<String, bool>,
     pub(crate) confirm_url: Option<String>,
     pub(crate) setup: Option<SetupForm>,
+    pub(crate) settings_open: bool,
+    pub(crate) confirm_remove: Option<String>,
     pub(crate) core_ready: bool,
     pub(crate) fatal: Option<String>,
 }
@@ -239,6 +241,8 @@ impl App {
             sync: HashMap::new(),
             confirm_url: None,
             setup: None,
+            settings_open: false,
+            confirm_remove: None,
             core_ready: false,
             fatal: None,
         }
@@ -300,7 +304,7 @@ impl App {
         self.picked.clear();
         self.snippet_asked.clear();
         self.row_rects.clear();
-    self.searching = false;
+        self.searching = false;
         self.search_pending = None;
         self.server_query = None;
         self.server_total = 0;
@@ -447,7 +451,13 @@ impl App {
         }
     }
 
-    pub(crate) fn triage(&mut self, ids: Vec<i64>, action: MailAction, now: Instant, at: Option<egui::Pos2>) {
+    pub(crate) fn triage(
+        &mut self,
+        ids: Vec<i64>,
+        action: MailAction,
+        now: Instant,
+        at: Option<egui::Pos2>,
+    ) {
         let mut items: Vec<(usize, Message)> = vec![];
         for id in &ids {
             if let Some(i) = self.messages.iter().position(|e| e.id == *id) {
@@ -591,7 +601,34 @@ impl App {
                         self.setup = Some(SetupForm::new());
                     }
                 }
-                Ev::Accounts(a) => self.accounts = a,
+                Ev::Accounts(a) => {
+                    self.accounts = a;
+                    let ids: HashSet<String> = self.accounts.iter().map(|x| x.id.clone()).collect();
+                    self.sync.retain(|id, _| ids.contains(id));
+                    if let Some(id) = &self.confirm_remove {
+                        if !ids.contains(id) {
+                            self.confirm_remove = None;
+                        }
+                    }
+                    let selected_gone = self
+                        .selected
+                        .as_ref()
+                        .map(|id| !ids.contains(id))
+                        .unwrap_or(false);
+                    if selected_gone {
+                        if let Some(first) = self.accounts.first().cloned() {
+                            self.select_account(first.id);
+                        } else {
+                            self.selected = None;
+                            self.mailboxes.clear();
+                            self.drafts_mode = false;
+                            self.reset_list();
+                            if self.setup.is_none() {
+                                self.setup = Some(SetupForm::new());
+                            }
+                        }
+                    }
+                }
                 Ev::Mailboxes { account, boxes } => {
                     if Some(&account) == self.selected.as_ref() {
                         if let Some(inbox) =
@@ -728,7 +765,7 @@ impl App {
                         }
                     }
                 }
-                                Ev::SearchResults {
+                Ev::SearchResults {
                     account,
                     mailbox,
                     query,
@@ -878,8 +915,7 @@ impl App {
                             f.imap_port = imap_port.to_string();
                             f.smtp_host = smtp_host;
                             f.smtp_port = smtp_port.to_string();
-                            f.status =
-                                Some("Servers found. Check them, then Connect.".into());
+                            f.status = Some("Servers found. Check them, then Connect.".into());
                         }
                         f.busy = false;
                     }
@@ -942,7 +978,6 @@ impl App {
             }
         }
     }
-
 }
 
 impl eframe::App for App {
@@ -1009,13 +1044,14 @@ impl eframe::App for App {
             }
         }
 
-        let (cycle, debug, reduced, search_key) = ctx.input(|i| {
+        let (cycle, debug, reduced, search_key, settings_key) = ctx.input(|i| {
             let cmd = i.modifiers.command;
             (
                 cmd && !i.modifiers.shift && i.key_pressed(egui::Key::J),
                 i.key_pressed(egui::Key::F3),
                 cmd && i.modifiers.shift && i.key_pressed(egui::Key::J),
                 cmd && i.key_pressed(egui::Key::K),
+                cmd && i.key_pressed(egui::Key::Comma),
             )
         });
         if cycle {
@@ -1035,8 +1071,14 @@ impl eframe::App for App {
         if search_key {
             self.focus_search = true;
         }
+        if settings_key && self.setup.is_none() {
+            self.settings_open = !self.settings_open;
+            if !self.settings_open {
+                self.confirm_remove = None;
+            }
+        }
 
-        if !typing && self.setup.is_none() {
+        if !typing && self.setup.is_none() && !self.settings_open {
             let (down, up, open, esc, arch, del, star, unread, comp, rep, fwd, foc, back) = ctx
                 .input(|i| {
                     (
@@ -1141,6 +1183,8 @@ impl eframe::App for App {
                     self.read_mode = false;
                 } else if self.confirm_url.is_some() {
                     self.confirm_url = None;
+                } else if self.settings_open {
+                    // Settings owns Esc so it can cancel remove or close.
                 } else if self.setup.is_some() {
                     // Setup owns Esc so it can cancel without touching mail.
                 } else if self.compose.is_some() {
@@ -1238,6 +1282,7 @@ impl eframe::App for App {
         self.draw_reader(ctx, now);
         self.draw_compose(ctx);
         self.draw_setup(ctx, screen);
+        self.draw_settings(ctx, screen);
         self.draw_overlays(ctx, policy, now, screen);
 
         self.governor.maybe(self.fx.next_deadline());

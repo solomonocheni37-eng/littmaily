@@ -181,7 +181,11 @@ impl App {
         let av = egui::pos2(r.left() + 30.0, r.center().y);
         let domain =
             crate::core::avatars::domain_of(&theme::sender_addr(m.sender.as_deref().unwrap_or("")));
-        let icon = domain.as_ref().and_then(|d| self.avatars.get(d));
+        let icon = if self.cfg.sender_icons {
+            domain.as_ref().and_then(|d| self.avatars.get(d))
+        } else {
+            None
+        };
         let stamp = egui::Rect::from_center_size(av, egui::vec2(34.0, 34.0));
         let hole = if bg == egui::Color32::TRANSPARENT {
             theme::GLASS

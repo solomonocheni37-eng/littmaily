@@ -423,11 +423,15 @@ impl App {
                 let sender_addr = theme::sender_addr(&sender_raw);
                 let domain = crate::core::avatars::domain_of(&sender_addr);
                 let sender_tex: Option<(egui::TextureHandle, bool)> = if msg.is_some() {
-                    if let Some(tex) = domain
-                        .as_ref()
-                        .and_then(|d| self.avatars.get(d))
-                        .cloned()
-                    {
+                    let fetched = if self.cfg.sender_icons {
+                        domain
+                            .as_ref()
+                            .and_then(|d| self.avatars.get(d))
+                            .cloned()
+                    } else {
+                        None
+                    };
+                    if let Some(tex) = fetched {
                         Some((tex, true))
                     } else {
                         let ident_key = sender_addr.to_lowercase();

@@ -175,6 +175,11 @@ pub enum Cmd {
         smtp_host: String,
         smtp_port: u16,
     },
+    RemoveAccount(String),
+    SetSyncWindow {
+        account: String,
+        window: String,
+    },
 }
 
 pub enum Ev {

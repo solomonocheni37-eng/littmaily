@@ -21,7 +21,7 @@ accomplishment. Never make the user move a camera to read mail.
 - Dense virtualized list with keyboard navigation; unread-only toggle and
   newest/oldest sort.
 - Instant local filter (Ctrl+K) over loaded mail, with match count and
-  clear. Server-side search is on the roadmap.
+  clear. Enter runs server-side TEXT search in the current mailbox.
 - Select-visible plus bulk Archive / Delete / Mark unread, with undo toasts.
 - Fetch-older paging from the server; drafts mailbox.
 
@@ -35,9 +35,15 @@ accomplishment. Never make the user move a camera to read mail.
 - Postcard compose window; reply and forward are visually distinct.
 - Validation, discard confirmation, autofocus, Ctrl+Enter to send.
 
+### Accounts and settings
+- Add-account setup with provider discovery, IMAP login test, and keyring
+  password storage.
+- Settings (Ctrl+,) for motion plan, reduced motion, perf overlay, sender
+  icons, avatar services, per-account sync window, and account removal.
+
 ### Power model
 - `PowerPlan { Calm, Lively, Auto }`, default Auto: AC power is Lively,
-  battery is Calm. Toggle with Ctrl+J.
+  battery is Calm. Cycle with Ctrl+J.
 - **Calm idles at zero frames.** No ambient loop; event-triggered fades only.
 - Lively is polite: ambient motion pauses on focus loss and never fights
   typing or dragging.
@@ -58,7 +64,8 @@ Cargo workspace, Rust edition 2024:
 | `crates/crypto` | Cryptography and key handling | BSL 1.1 |
 
 The app UI is split by surface under `crates/littmaily-app/src/ui/`
-(inbox, reader, compose, sidebar, overlays, status bar, toasts), with the
+(inbox, reader, compose, sidebar, setup, settings, overlays, status bar,
+toasts), with the
 postal theme in `theme.rs`. Design invariants and the locked power model
 live in [`crates/littmaily-app/README.md`](crates/littmaily-app/README.md).
 
@@ -103,14 +110,14 @@ Settings and account management UI are still being completed; see Roadmap.
 | E | Archive |
 | X | Delete |
 | U | Mark unread |
-| Ctrl+J | Toggle Calm / Lively |
+| Ctrl+J | Cycle Calm / Lively / Auto |
+| Ctrl+, | Settings |
 
 ## Roadmap
 
-- Settings and account management UI
-- Outbox and action completion hardening
 - Draft Cc/Bcc and attachment persistence
 - Recipient autocomplete
+- Outbox and action completion hardening
 - Calendar and contacts UI on the `caldav` / `carddav` engines
 - Native release workflow and packaging
 - Final acceptance pass over the full mail UI

@@ -55,6 +55,13 @@ fn emit(ui: &std::sync::mpsc::Sender<Ev>, ctx: &egui::Context, ev: Ev) {
     ctx.request_repaint();
 }
 
+fn stop_worker(map: &WorkerMap, account: &str) {
+    if let Some((tx, handle)) = map.lock().unwrap().remove(account) {
+        let _ = tx.try_send(email_core::sync_worker::SyncCommand::Shutdown);
+        handle.abort();
+    }
+}
+
 pub fn spawn(ctx: egui::Context) -> Core {
     let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<Cmd>();
     let (ev_tx, ev_rx) = std::sync::mpsc::channel::<Ev>();
@@ -124,6 +131,77 @@ async fn handle(
                 .await
                 .unwrap_or_default();
             emit(&ui, &ctx, Ev::Accounts(a));
+        }
+        Cmd::RemoveAccount(account) => {
+            let email = AccountRepository::new(&pool)
+                .get_by_id(&account)
+                .await
+                .ok()
+                .flatten()
+                .map(|a| a.email);
+            stop_worker(&map, &account);
+            pool::evict(&account).await;
+            match AccountRepository::new(&pool).delete(&account).await {
+                Ok(()) => {
+                    let id = account.clone();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        session::delete_password(&id, "imap");
+                        session::delete_password(&id, "smtp");
+                    })
+                    .await;
+                    let a = AccountRepository::new(&pool)
+                        .list_all()
+                        .await
+                        .unwrap_or_default();
+                    emit(&ui, &ctx, Ev::Accounts(a));
+                    emit(
+                        &ui,
+                        &ctx,
+                        Ev::Info(match email {
+                            Some(e) => format!("Removed {e}"),
+                            None => "Account removed".into(),
+                        }),
+                    );
+                }
+                Err(e) => emit(
+                    &ui,
+                    &ctx,
+                    Ev::Error(format!("Could not remove account: {e}")),
+                ),
+            }
+        }
+        Cmd::SetSyncWindow { account, window } => {
+            let valid = matches!(
+                window.as_str(),
+                "LAST_100_MESSAGES" | "LAST_30_DAYS" | "LAST_6_MONTHS" | "EVERYTHING"
+            );
+            if !valid {
+                emit(
+                    &ui,
+                    &ctx,
+                    Ev::Error(format!("Unknown sync window: {window}")),
+                );
+            } else {
+                match AccountRepository::new(&pool)
+                    .update_sync_window(&account, &window)
+                    .await
+                {
+                    Ok(()) => {
+                        stop_worker(&map, &account);
+                        let a = AccountRepository::new(&pool)
+                            .list_all()
+                            .await
+                            .unwrap_or_default();
+                        emit(&ui, &ctx, Ev::Accounts(a));
+                        emit(&ui, &ctx, Ev::Info("Sync window updated".into()));
+                    }
+                    Err(e) => emit(
+                        &ui,
+                        &ctx,
+                        Ev::Error(format!("Could not update sync window: {e}")),
+                    ),
+                }
+            }
         }
         Cmd::Mailboxes(account) => {
             let boxes = MailboxRepository::new(&pool)
@@ -569,24 +647,14 @@ async fn handle(
                             "Timed out connecting to {imap_host}:{imap_port}. Check the host and port."
                         )),
                     ),
-                    Ok(Err(e)) => emit(
-                        &ui,
-                        &ctx,
-                        Ev::SetupError(format!("IMAP login failed: {e}")),
-                    ),
+                    Ok(Err(e)) => {
+                        emit(&ui, &ctx, Ev::SetupError(format!("IMAP login failed: {e}")))
+                    }
                     Ok(Ok(_boxes)) => {
                         let created = AccountRepository::new(&pool)
                             .create(
-                                &email,
-                                &provider,
-                                &imap_host,
-                                imap_port,
-                                &smtp_host,
-                                smtp_port,
-                                "password",
-                                None,
-                                None,
-                                None,
+                                &email, &provider, &imap_host, imap_port, &smtp_host, smtp_port,
+                                "password", None, None, None,
                             )
                             .await;
                         match created {
@@ -608,9 +676,7 @@ async fn handle(
                                         emit(&ui, &ctx, Ev::AccountAdded(acc));
                                     }
                                     Ok(Err(e)) => {
-                                        let _ = AccountRepository::new(&pool)
-                                            .delete(&acc.id)
-                                            .await;
+                                        let _ = AccountRepository::new(&pool).delete(&acc.id).await;
                                         session::delete_password(&acc.id, "imap");
                                         session::delete_password(&acc.id, "smtp");
                                         emit(
@@ -622,9 +688,7 @@ async fn handle(
                                         );
                                     }
                                     Err(e) => {
-                                        let _ = AccountRepository::new(&pool)
-                                            .delete(&acc.id)
-                                            .await;
+                                        let _ = AccountRepository::new(&pool).delete(&acc.id).await;
                                         session::delete_password(&acc.id, "imap");
                                         session::delete_password(&acc.id, "smtp");
                                         emit(
@@ -761,7 +825,11 @@ async fn search_server(
     limit: usize,
 ) {
     if mailbox.starts_with("__") {
-        emit(ui, ctx, Ev::Error("Server search needs a real mailbox.".into()));
+        emit(
+            ui,
+            ctx,
+            Ev::Error("Server search needs a real mailbox.".into()),
+        );
         return;
     }
     let Some(acc) = account(pool, &acc_id).await else {

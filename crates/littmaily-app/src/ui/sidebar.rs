@@ -58,23 +58,30 @@ fn draw_marker(p: &egui::Painter, center: egui::Pos2, marker: SlotMarker, color:
         }
         SlotMarker::Draft => {
             p.line_segment(
-                [center + egui::vec2(-5.0, 5.0), center + egui::vec2(4.0, -4.0)],
+                [
+                    center + egui::vec2(-5.0, 5.0),
+                    center + egui::vec2(4.0, -4.0),
+                ],
                 stroke,
             );
             p.line_segment(
-                [center + egui::vec2(4.0, -4.0), center + egui::vec2(6.0, -6.0)],
+                [
+                    center + egui::vec2(4.0, -4.0),
+                    center + egui::vec2(6.0, -6.0),
+                ],
                 stroke,
             );
             p.line_segment(
-                [center + egui::vec2(-6.0, 6.0), center + egui::vec2(-3.0, 6.0)],
+                [
+                    center + egui::vec2(-6.0, 6.0),
+                    center + egui::vec2(-3.0, 6.0),
+                ],
                 stroke,
             );
         }
         SlotMarker::Trash => {
-            let body = egui::Rect::from_center_size(
-                center + egui::vec2(0.0, 1.0),
-                egui::vec2(10.0, 11.0),
-            );
+            let body =
+                egui::Rect::from_center_size(center + egui::vec2(0.0, 1.0), egui::vec2(10.0, 11.0));
             p.rect_stroke(body, 1.5, stroke, egui::StrokeKind::Inside);
             p.line_segment(
                 [
@@ -105,7 +112,10 @@ fn draw_marker(p: &egui::Painter, center: egui::Pos2, marker: SlotMarker, color:
         SlotMarker::Spam => {
             p.circle_stroke(center, 6.0, stroke);
             p.line_segment(
-                [center + egui::vec2(-4.0, 4.0), center + egui::vec2(4.0, -4.0)],
+                [
+                    center + egui::vec2(-4.0, 4.0),
+                    center + egui::vec2(4.0, -4.0),
+                ],
                 stroke,
             );
         }
@@ -122,10 +132,8 @@ fn draw_marker(p: &egui::Painter, center: egui::Pos2, marker: SlotMarker, color:
             ));
         }
         SlotMarker::Folder => {
-            let body = egui::Rect::from_center_size(
-                center + egui::vec2(0.0, 1.0),
-                egui::vec2(14.0, 10.0),
-            );
+            let body =
+                egui::Rect::from_center_size(center + egui::vec2(0.0, 1.0), egui::vec2(14.0, 10.0));
             p.rect_stroke(body, 1.5, stroke, egui::StrokeKind::Inside);
             p.line_segment(
                 [
@@ -155,10 +163,8 @@ fn account_slot(
     selected: bool,
     connected: Option<bool>,
 ) -> bool {
-    let (rect, _) = ui.allocate_exact_size(
-        egui::vec2(ui.available_width(), 28.0),
-        egui::Sense::hover(),
-    );
+    let (rect, _) =
+        ui.allocate_exact_size(egui::vec2(ui.available_width(), 28.0), egui::Sense::hover());
     let resp = ui.interact(rect, id, egui::Sense::click());
     let resp = resp
         .on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -231,10 +237,8 @@ fn mailbox_slot(
     marker: SlotMarker,
     unread: i64,
 ) -> bool {
-    let (rect, _) = ui.allocate_exact_size(
-        egui::vec2(ui.available_width(), 26.0),
-        egui::Sense::hover(),
-    );
+    let (rect, _) =
+        ui.allocate_exact_size(egui::vec2(ui.available_width(), 26.0), egui::Sense::hover());
     let resp = ui.interact(rect, id, egui::Sense::click());
     let resp = resp
         .on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -270,13 +274,9 @@ fn mailbox_slot(
         None
     };
     let reserve = if let Some(text) = &count_text {
-        p.layout_no_wrap(
-            text.clone(),
-            egui::FontId::proportional(10.5),
-            theme::NIGHT,
-        )
-        .size()
-        .x
+        p.layout_no_wrap(text.clone(), egui::FontId::proportional(10.5), theme::NIGHT)
+            .size()
+            .x
             + 24.0
     } else {
         10.0
@@ -346,6 +346,21 @@ impl App {
                         ) && self.setup.is_none()
                         {
                             self.setup = Some(crate::app::SetupForm::new());
+                        }
+                        if mailbox_slot(
+                            ui,
+                            ui.id().with("settings"),
+                            "Settings",
+                            "Settings (Ctrl+,)",
+                            self.settings_open,
+                            SlotMarker::Folder,
+                            0,
+                        ) && self.setup.is_none()
+                        {
+                            self.settings_open = !self.settings_open;
+                            if !self.settings_open {
+                                self.confirm_remove = None;
+                            }
                         }
                         ui.add_space(10.0);
                         theme::section_label(ui, "MAILBOXES");
