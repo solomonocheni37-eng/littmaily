@@ -21,21 +21,25 @@ jobs:
             platform: linux-x86_64
             archive: tar.gz
             binary: littmaily
+            formats: deb,appimage
           - os: windows-latest
             target: x86_64-pc-windows-msvc
             platform: windows-x86_64
             archive: zip
             binary: littmaily.exe
+            formats: nsis
           - os: macos-latest
             target: aarch64-apple-darwin
             platform: macos-arm64
             archive: tar.gz
             binary: littmaily
+            formats: dmg
           - os: macos-latest
             target: x86_64-apple-darwin
             platform: macos-x86_64
             archive: tar.gz
             binary: littmaily
+            formats: dmg
     steps:
       - uses: actions/checkout@v4
 
@@ -72,6 +76,28 @@ jobs:
       - name: build
         run: cargo build --release --locked -p littmaily-app --target ${{ matrix.target }}
 
+      # Installers are added alongside the portable archives; the
+      # in-app update check keeps pointing at the portable asset.
+      - name: cache cargo-packager
+        id: packager-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cargo/bin/cargo-packager*
+          key: cargo-packager-0.11.8-${{ runner.os }}-${{ runner.arch }}
+
+      - name: install cargo-packager
+        if: steps.packager-cache.outputs.cache-hit != 'true'
+        run: cargo install cargo-packager --version 0.11.8 --locked
+
+      - name: package installers
+        shell: bash
+        env:
+          APPIMAGE_EXTRACT_AND_RUN: "1"
+        run: |
+          rm -rf packager-out crates/littmaily-app/packager-out
+          cargo packager --release -p littmaily-app --target ${{ matrix.target }} --formats ${{ matrix.formats }} --out-dir packager-out
+          ls -la packager-out 2>/dev/null || ls -la crates/littmaily-app/packager-out
+
       - name: package
         shell: bash
         run: |
@@ -86,7 +112,13 @@ jobs:
           else
             tar -czf "$archive" -C dist "$name"
           fi
-          python -c "import hashlib,pathlib,sys; p=pathlib.Path(sys.argv[1]); p.with_name(p.name + '.sha256').write_text(hashlib.sha256(p.read_bytes()).hexdigest() + '  ' + p.name + chr(10))" "$archive"
+          cp packager-out/* artifacts/ 2>/dev/null || cp crates/littmaily-app/packager-out/* artifacts/
+          for f in artifacts/*; do
+            case "$f" in
+              *.sha256) continue ;;
+            esac
+            python -c "import hashlib,pathlib,sys; p=pathlib.Path(sys.argv[1]); p.with_name(p.name + '.sha256').write_text(hashlib.sha256(p.read_bytes()).hexdigest() + ' ' + p.name + chr(10))" "$f"
+          done
           ls -la artifacts
 
       - uses: actions/upload-artifact@v4
