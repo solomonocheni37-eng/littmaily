@@ -470,4 +470,15 @@ mod tests {
         assert_eq!(a.attrs.get("href").unwrap(), "https://x.com/?a=1&b=2");
         assert_eq!(a.attrs.get("title").unwrap(), "a > b");
     }
+
+    #[test]
+    fn media_rules_do_not_apply_unconditionally() {
+        let d = parse(
+            "<style>@media only screen and (max-width:600px){table,tbody,td{display:table !important;width:100% !important}} td{color:#ff0000}</style><table><tr><td>Hi</td></tr></table>",
+        );
+        let td = d.els.iter().find(|e| e.tag == "td").unwrap();
+        assert!(matches!(td.style.display, style::Display::TableCell));
+        assert!(matches!(td.style.width, None));
+        assert_eq!(td.style.color, egui::Color32::from_rgb(255, 0, 0));
+    }
 }

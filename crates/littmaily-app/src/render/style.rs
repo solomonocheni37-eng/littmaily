@@ -438,13 +438,35 @@ pub fn parse_stylesheet(css: &str) -> Vec<Rule> {
     while i < css.len() {
         let Some(o) = css[i..].find('{') else { break };
         let open = i + o;
-        let Some(c) = css[open..].find('}') else {
-            break;
-        };
-        let close = open + c;
         let sel = css[i..open].trim();
+        let sel = sel.rsplit(';').next().unwrap_or(sel).trim();
+        // At-rules (@media, @font-face, ...) wrap nested rules. The cascade
+        // has no viewport width, so skip the whole block: applying mobile
+        // media rules unconditionally turned every td into display:table
+        // with width:100% and blanked the email.
+        if sel.starts_with('@') {
+            let mut depth = 0usize;
+            let mut j = open;
+            while j < css.len() {
+                match css.as_bytes()[j] {
+                    b'{' => depth += 1,
+                    b'}' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+                j += 1;
+            }
+            i = j + 1;
+            continue;
+        }
+        let Some(c) = css[open..].find('}') else { break };
+        let close = open + c;
         let body = &css[open + 1..close];
-        if !sel.starts_with('@') && !sel.is_empty() {
+        if !sel.is_empty() {
             let decls: Vec<(String, String)> = body
                 .split(';')
                 .filter_map(|d| {
@@ -796,6 +818,16 @@ pub fn cascade(doc: &mut Doc, rules: &[Rule]) {
                 st.display = Display::Img;
             } else if tag == "br" {
                 st.display = Display::Br;
+            }
+        }
+        // Table structure stays structural, like img/br above: email CSS
+        // that restyles td/tr/table display breaks row/cell layout.
+        if st.display != Display::None {
+            match tag.as_str() {
+                "td" | "th" => st.display = Display::TableCell,
+                "tr" => st.display = Display::TableRow,
+                "table" => st.display = Display::Table,
+                _ => {}
             }
         }
         doc.els[idx].style = st;
