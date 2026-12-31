@@ -25,7 +25,6 @@ rand = "0.8"
 sha2 = "0.10"
 url = "2"
 mail-parser = "0.9"
-ammonia = "4"
 lettre = { version = "0.11", default-features = false, features = [
     "tokio1",
     "rustls-tls",
@@ -37,7 +36,6 @@ lettre = { version = "0.11", default-features = false, features = [
 # Added for Provider Auto-Discovery
 roxmltree = "0.20"
 hickory-resolver = { version = "0.24", features = ["tokio-runtime"] }
-mailparse = "0.14"
 tracing = "0.1"
 zeroize = "1.8"
 crypto = { path = "../crypto" }

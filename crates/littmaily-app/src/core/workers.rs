@@ -1118,19 +1118,19 @@ mod tests {
         assert_eq!(pick_sent(&noselect), None);
         assert!(send_permanent("Invalid to address: bad"));
         assert!(!send_permanent("SMTP send failed: connection reset"));
+    }
 
-        #[test]
-        fn archive_pick() {
-            let gmail = vec![
-                ("INBOX".to_string(), "[]".to_string()),
-                ("[Gmail]/All Mail".to_string(), "[]".to_string()),
-            ];
-            assert_eq!(pick_archive(&gmail).as_deref(), Some("[Gmail]/All Mail"));
-            let plain = vec![
-                ("All Mail".to_string(), "[]".to_string()),
-                ("Archive".to_string(), "[]".to_string()),
-            ];
-            assert_eq!(pick_archive(&plain).as_deref(), Some("Archive"));
-        }
+    #[test]
+    fn archive_pick() {
+        let gmail = vec![
+            ("INBOX".to_string(), "[]".to_string()),
+            ("[Gmail]/All Mail".to_string(), "[]".to_string()),
+        ];
+        assert_eq!(pick_archive(&gmail).as_deref(), Some("[Gmail]/All Mail"));
+        let plain = vec![
+            ("All Mail".to_string(), "[]".to_string()),
+            ("Archive".to_string(), "[]".to_string()),
+        ];
+        assert_eq!(pick_archive(&plain).as_deref(), Some("Archive"));
     }
 }

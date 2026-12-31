@@ -15,11 +15,8 @@ path = "src/main.rs"
 eframe = { version = "=0.31.1", features = ["wgpu"] }
 egui = "=0.31.1"
 wgpu = "24"                  # matches eframe 0.31's wgpu (Tier 2 scene)
-glam = "0.29"
 bytemuck = "1"
 
-# --- battery ---
-starship-battery = "0.12"
 
 # --- backend bridge (reused crates, unchanged) ---
 email-core = { path = "../email-core" }

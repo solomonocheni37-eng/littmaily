@@ -29,7 +29,7 @@ pub enum BodyState {
     Err(String),
 }
 
-struct Pending {
+pub(crate) struct Pending {
     toast: u64,
     due: Instant,
     items: Vec<(usize, Message)>,

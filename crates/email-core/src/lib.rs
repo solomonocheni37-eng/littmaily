@@ -188,7 +188,6 @@ impl async_imap::Authenticator for Xoauth2Authenticator {
 /// `TcpStream::connect(hostname)` tries addresses in OS order; a stale IPv6
 /// route blocks for the full kernel TCP timeout (~2 min) before falling back.
 async fn dial(host: &str, port: u16) -> std::io::Result<TcpStream> {
-    let t = std::time::Instant::now();
     let addrs = resolve(host, port).await?;
     let mut order: Vec<std::net::SocketAddr> = addrs.iter().filter(|a| a.is_ipv4()).copied().collect();
     order.extend(addrs.iter().filter(|a| a.is_ipv6()).copied());
