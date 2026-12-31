@@ -9,6 +9,7 @@ pub mod mime;
 pub mod pool;
 pub mod remote;
 pub mod session;
+pub mod update;
 pub mod workers;
 
 use events::{AttView, BodyView, Cmd, DraftView, Ev, MailAction, OutboxView};
@@ -148,6 +149,10 @@ async fn handle(
     map: WorkerMap,
 ) {
     match cmd {
+        Cmd::CheckUpdate => {
+            let result = update::check().await;
+            emit(&ui, &ctx, Ev::UpdateChecked(result));
+        }
         Cmd::RefreshAccounts => {
             let a = AccountRepository::new(&pool)
                 .list_all()

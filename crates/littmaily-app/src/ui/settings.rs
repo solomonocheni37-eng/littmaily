@@ -164,7 +164,51 @@ impl App {
                         }
 
                         ui.add_space(12.0);
-                        theme::section_label(ui, "ACCOUNTS");
+                        theme::section_label(ui, "UPDATES");
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "Littmaily {}",
+                                crate::core::update::CURRENT_VERSION
+                            ))
+                            .size(13.0)
+                            .color(theme::PAPER),
+                        );
+                        let label = if self.update_busy {
+                            "Checking..."
+                        } else {
+                            "Check for updates"
+                        };
+                        if chip(ui, label, false) && !self.update_busy {
+                            self.update_busy = true;
+                            self.update_status.clear();
+                            self.update_info = None;
+                            self.core.send(Cmd::CheckUpdate);
+                        }
+                    });
+                    if !self.update_status.is_empty() {
+                        ui.label(
+                            egui::RichText::new(&self.update_status)
+                                .size(11.0)
+                                .color(theme::MUTED),
+                        );
+                    }
+                    if let Some(info) = self.update_info.clone() {
+                        if info.newer {
+                            ui.horizontal(|ui| {
+                                if let Some(url) = &info.asset_url {
+                                    if chip(ui, "Download", true) {
+                                        let _ = open::that(url.clone());
+                                    }
+                                }
+                                if chip(ui, "Release notes", false) {
+                                    let _ = open::that(info.page_url.clone());
+                                }
+                            });
+                        }
+                    }
+                    ui.add_space(12.0);
+                    theme::section_label(ui, "ACCOUNTS");
                         for acc in self.accounts.clone() {
                             let card_w = ui.available_width();
                             egui::Frame::new()

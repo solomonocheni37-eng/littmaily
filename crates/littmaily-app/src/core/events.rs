@@ -2,6 +2,7 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use storage::models::{Account, Mailbox, Message};
+use crate::core::update::UpdateInfo;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct MailId {
@@ -331,7 +332,8 @@ pub enum Cmd {
         book_id: i64,
         url: String,
         etag: String,
-    },
+    },    CheckUpdate,
+
 }
 
 pub enum Ev {
@@ -449,5 +451,6 @@ pub enum Ev {
     DavDone {
         account: String,
         message: String,
-    },
+    },    UpdateChecked(Result<UpdateInfo, String>),
+
 }

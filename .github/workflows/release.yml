@@ -7,87 +7,114 @@ on:
   workflow_dispatch:
 
 jobs:
-  publish-tauri:
+  build:
+    name: build ${{ matrix.platform }}
+    runs-on: ${{ matrix.os }}
     permissions:
-      contents: write
+      contents: read
     strategy:
       fail-fast: false
       matrix:
         include:
-          - platform: "macos-latest"
-            args: "--target aarch64-apple-darwin"
-          - platform: "macos-latest"
-            args: "--target x86_64-apple-darwin"
-          - platform: "ubuntu-22.04"
-            args: ""
-          - platform: "windows-latest"
-            args: ""
-
-    runs-on: ${{ matrix.platform }}
+          - os: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+            platform: linux-x86_64
+            archive: tar.gz
+            binary: littmaily
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            platform: windows-x86_64
+            archive: zip
+            binary: littmaily.exe
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            platform: macos-arm64
+            archive: tar.gz
+            binary: littmaily
+          - os: macos-latest
+            target: x86_64-apple-darwin
+            platform: macos-x86_64
+            archive: tar.gz
+            binary: littmaily
     steps:
       - uses: actions/checkout@v4
 
-      # GUARD: the git tag MUST match tauri.conf.json and Cargo.toml versions.
-      # tauri-action names the release from tauri.conf.json, not from the tag,
-      # so a mismatch silently publishes assets under the wrong tag.
+      # The tag must match the app version, or the in-app update check
+      # compares against a version that was never shipped.
       - name: verify tag matches app version
         if: startsWith(github.ref, 'refs/tags/v')
         shell: bash
         run: |
-          TAG="${GITHUB_REF_NAME#v}"
-          CONF=$(node -p "require('./crates/tauri-app/tauri.conf.json').version")
-          CARGO=$(grep -m1 '^version = ' crates/tauri-app/Cargo.toml | cut -d'"' -f2)
-          echo "tag=$TAG conf=$CONF cargo=$CARGO"
-          if [ "$TAG" != "$CONF" ] || [ "$TAG" != "$CARGO" ]; then
-            echo "::error::Version mismatch: tag v$TAG vs tauri.conf.json $CONF vs Cargo.toml $CARGO"
+          tag="${GITHUB_REF_NAME#v}"
+          cargo_version=$(grep -m1 '^version = ' crates/littmaily-app/Cargo.toml | cut -d '"' -f2)
+          echo "tag=$tag cargo=$cargo_version"
+          if test "$tag" != "$cargo_version"; then
+            echo "::error::Version mismatch: tag v$tag vs Cargo.toml $cargo_version"
             exit 1
           fi
-
-      - name: setup node
-        uses: actions/setup-node@v4
-        with:
-          node-version: lts/*
 
       - name: install Rust stable
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.platform == 'macos-latest' && 'aarch64-apple-darwin,x86_64-apple-darwin' || '' }}
+          targets: ${{ matrix.target }}
 
-      # Repeat releases skip recompiling the whole workspace (big win with
-      # vendored SQLCipher/OpenSSL in the dependency tree).
       - name: rust cache
         uses: Swatinem/rust-cache@v2
         with:
-          workspaces: "./crates/tauri-app -> target"
+          key: ${{ matrix.target }}
 
-      - name: install dependencies (ubuntu only)
-        if: matrix.platform == 'ubuntu-22.04'
+      - name: install Linux dependencies
+        if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf
+          sudo apt-get install -y libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libx11-dev libxcb1-dev libxrandr-dev libxi-dev libgl1-mesa-dev libegl1-mesa-dev libdbus-1-dev pkg-config
 
-      # npm ci (not npm install): installs exactly what package-lock.json pins,
-      # so shipped bundles are reproducible from the commit.
-      - name: install frontend dependencies
-        run: npm ci --prefix frontend
+      - name: build
+        run: cargo build --release --locked -p littmaily-app --target ${{ matrix.target }}
 
-      - name: build frontend manually
-        # We build the frontend here because tauri.conf.json's beforeBuildCommand
-        # expects to run in the root directory, but tauri-action executes it
-        # relative to the projectPath (crates/tauri-app).
-        run: npm run build --prefix frontend
+      - name: package
+        shell: bash
+        run: |
+          version=$(grep -m1 '^version = ' crates/littmaily-app/Cargo.toml | cut -d '"' -f2)
+          name="littmaily-$version-${{ matrix.platform }}"
+          mkdir -p "dist/$name" artifacts
+          cp "target/${{ matrix.target }}/release/${{ matrix.binary }}" "dist/$name/"
+          cp README.md LICENSE "dist/$name/"
+          archive="artifacts/$name.${{ matrix.archive }}"
+          if test "${{ matrix.archive }}" = "zip"; then
+            python -c "import shutil,sys; shutil.make_archive(sys.argv[1], 'zip', 'dist', sys.argv[2])" "artifacts/$name" "$name"
+          else
+            tar -czf "$archive" -C dist "$name"
+          fi
+          python -c "import hashlib,pathlib,sys; p=pathlib.Path(sys.argv[1]); p.with_name(p.name + '.sha256').write_text(hashlib.sha256(p.read_bytes()).hexdigest() + '  ' + p.name + chr(10))" "$archive"
+          ls -la artifacts
 
-      - uses: tauri-apps/tauri-action@v0
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          # REQUIRED: Signs the update bundles so the app trusts the download
-          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+      - uses: actions/upload-artifact@v4
         with:
-          tagName: v__VERSION__
-          releaseName: "Littmaily v__VERSION__"
-          releaseBody: "See the assets to download this version and install."
-          releaseDraft: false
-          prerelease: false
-          projectPath: "./crates/tauri-app"
-          args: ${{ matrix.args }}
+          name: littmaily-${{ matrix.platform }}
+          path: artifacts/*
+          if-no-files-found: error
+
+  release:
+    name: publish release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: publish
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          ls -la artifacts
+          if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" artifacts/* --repo "$GITHUB_REPOSITORY" --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" artifacts/* --repo "$GITHUB_REPOSITORY" --title "Littmaily $GITHUB_REF_NAME" --generate-notes
+          fi

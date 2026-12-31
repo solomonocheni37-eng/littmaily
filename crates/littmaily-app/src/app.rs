@@ -154,6 +154,9 @@ pub struct App {
     pub(crate) setup: Option<SetupForm>,
     pub(crate) settings_open: bool,
     pub(crate) confirm_remove: Option<String>,
+    pub(crate) update_busy: bool,
+    pub(crate) update_status: String,
+    pub(crate) update_info: Option<crate::core::update::UpdateInfo>,
     pub(crate) core_ready: bool,
     pub(crate) fatal: Option<String>,
 }
@@ -278,6 +281,9 @@ impl App {
             setup: None,
             settings_open: false,
             confirm_remove: None,
+            update_busy: false,
+            update_status: String::new(),
+            update_info: None,
             core_ready: false,
             fatal: None,
         }
@@ -1114,6 +1120,26 @@ impl App {
                     } else {
                         self.toasts
                             .push(format!("Setup: {e}"), timing::UNDO_WINDOW, None);
+                    }
+                }
+                Ev::UpdateChecked(result) => {
+                    self.update_busy = false;
+                    match result {
+                        Ok(info) => {
+                            self.update_status = if info.newer {
+                                format!("Version {} is available", info.latest)
+                            } else {
+                                format!(
+                                    "You are on the latest version ({})",
+                                    crate::core::update::CURRENT_VERSION
+                                )
+                            };
+                            self.update_info = Some(info);
+                        }
+                        Err(e) => {
+                            self.update_status = e;
+                            self.update_info = None;
+                        }
                     }
                 }
                 Ev::Fatal(e) => self.fatal = Some(e),

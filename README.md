@@ -37,6 +37,7 @@ real accomplishment. Never make the user move a camera to read mail.
 | 🔑 **Proper setup** | Provider discovery, IMAP login test before saving, passwords in the OS keyring |
 | ⚙️ **Settings** | Motion plan, reduced motion, perf overlay, sender icons, avatar services, sync window, account removal |
 | 🗓 **Calendar & contacts** | Agenda and address book in the sidebar, create/edit/delete over CalDAV/CardDAV; Gmail needs Google OAuth for DAV, not wired yet |
+| 📦 **Native releases** | Linux, Windows, and macOS builds on GitHub Releases with SHA-256 checksums; Settings checks for a newer version and opens the right download |
 
 ## The power model
 
@@ -109,7 +110,7 @@ Checks:
 ## Roadmap
 
 - [x] Calendar and contacts UI on the `caldav` / `carddav` engines
-- [ ] Native release workflow, packaging, and in-app update
+- [x] Native release workflow, packaging, and in-app update
 - [ ] Final acceptance pass over the full mail UI
 
 ## Licensing
