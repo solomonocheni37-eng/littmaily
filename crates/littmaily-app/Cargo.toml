@@ -1,6 +1,6 @@
 [package]
 name = "littmaily-app"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2024"
 license = "BUSL-1.1"
 description = "Littmaily — a cozy post-office email client. Battery-first egui/wgpu."
