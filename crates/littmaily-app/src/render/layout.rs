@@ -244,15 +244,25 @@ impl<'a> M<'a> {
         if st.display == Display::Br {
             return W::default();
         }
+        // A fixed width on a table cell is a floor, not a cap: auto table
+        // layout grows the column to the cell min-content when that is
+        // larger. GitHub declares width:24px on its Status header with
+        // 16px left padding; capping at 40 split the word mid-way.
+        // Remember the floor and apply it after measuring content below.
+        let mut fixed_cell = None;
         if let Some(d) = st.width {
             match d {
-                // A fixed width is a real minimum.
                 super::style::Dim::Px(v) => {
                     let t = v + pad;
-                    return W {
-                        min: t.min(basis.max(1.0)),
-                        max: t,
-                    };
+                    if st.display == Display::TableCell {
+                        fixed_cell = Some(t);
+                    } else {
+                        // A fixed width is a real minimum.
+                        return W {
+                            min: t.min(basis.max(1.0)),
+                            max: t,
+                        };
+                    }
                 }
                 // CSS treats percentage widths as `auto` for intrinsic sizing.
                 // Resolving them here made a nested 100%-width table demand the
@@ -291,10 +301,18 @@ impl<'a> M<'a> {
             }
         }
         acc.max = acc.max.max(line);
-        W {
+        let mut w = W {
             min: acc.min + pad,
             max: acc.max + pad,
+        };
+        if let Some(t) = fixed_cell {
+            // Specified width floors both bounds, but preferred width does
+            // not grow past it for wrappable content: max is the larger of
+            // the floor and min-content, not max-content.
+            w.min = w.min.max(t.min(basis.max(1.0)));
+            w.max = w.min.max(t);
         }
+        w
     }
 
     fn gather_rows(&self, idx: usize) -> Vec<Vec<Cell>> {
@@ -365,7 +383,13 @@ impl<'a> M<'a> {
             .max(1)
     }
 
-    fn col_bounds(&self, rows: &[Vec<Cell>], ncols: usize, basis: f32) -> (Vec<f32>, Vec<f32>) {
+    fn col_bounds(
+        &self,
+        rows: &[Vec<Cell>],
+        ncols: usize,
+        basis: f32,
+        cellpadding: f32,
+    ) -> (Vec<f32>, Vec<f32>) {
         let mut cmin = vec![0.0f32; ncols];
         let mut cmax = vec![0.0f32; ncols];
         for row in rows {
@@ -375,7 +399,16 @@ impl<'a> M<'a> {
                     break;
                 }
                 let span = cell.colspan.min(ncols - col);
-                let w = self.measure(cell.idx, basis);
+                let mut w = self.measure(cell.idx, basis);
+                // measure() only counted CSS padding. table() also subtracts
+                // the cellpadding fallback at layout time, so a column granted
+                // exactly its min-content still had cellpadding stolen from
+                // the text box. Count it here so min means min.
+                let cst = &self.doc.el(cell.idx).style;
+                let extra = (if cst.pl > 0.0 { 0.0 } else { cellpadding })
+                    + (if cst.pr > 0.0 { 0.0 } else { cellpadding });
+                w.min += extra;
+                w.max += extra;
                 if span == 1 {
                     cmin[col] = cmin[col].max(w.min);
                     cmax[col] = cmax[col].max(w.max);
@@ -408,7 +441,7 @@ impl<'a> M<'a> {
         let st = &self.doc.el(idx).style;
         let rows = self.gather_rows(idx);
         let n = self.col_count(&rows);
-        let (cmin, cmax) = self.col_bounds(&rows, n, basis);
+        let (cmin, cmax) = self.col_bounds(&rows, n, basis, st.cellpadding);
         let chrome = st.cellspacing * (n + 1) as f32 + 2.0 * st.border_w;
         W {
             min: cmin.iter().sum::<f32>() + chrome,
@@ -878,7 +911,7 @@ impl<'a> M<'a> {
         let bw = st.border_w;
         let chrome = sp * (n + 1) as f32 + 2.0 * bw;
         let inner_avail = (outer - chrome).max(4.0);
-        let (cmin, cmax) = self.col_bounds(&rows, n, inner_avail);
+        let (cmin, cmax) = self.col_bounds(&rows, n, inner_avail, st.cellpadding);
         let cols = distribute(&cmin, &cmax, inner_avail);
         self.tables.borrow_mut().push(format!(
             "table idx={idx} outer={outer:.1} chrome={chrome:.1} avail={inner_avail:.1} n={n}\n  min={cmin:?}\n  max={cmax:?}\n  cols={cols:?}"
@@ -1016,6 +1049,40 @@ fn distribute(min: &[f32], max: &[f32], avail: f32) -> Vec<f32> {
     if avail <= sum_min {
         if sum_min <= 0.0 {
             return vec![avail / n as f32; n];
+        }
+        // Short-word columns (a Status header, a date, an amount) keep
+        // their full min-content. Breaking "Status" into Stat/us to feed
+        // a column whose longest token is a 200px email address is the
+        // wrong trade: long tokens absorb the whole deficit, floored at
+        // 28px, because URLs and addresses break acceptably.
+        let short: Vec<bool> = min.iter().map(|m| *m <= 96.0).collect();
+        let short_sum: f32 = min
+            .iter()
+            .zip(&short)
+            .filter(|(_, s)| **s)
+            .map(|(m, _)| *m)
+            .sum();
+        let large: Vec<f32> = min
+            .iter()
+            .zip(&short)
+            .filter(|(_, s)| !**s)
+            .map(|(m, _)| *m)
+            .collect();
+        if !large.is_empty() && short_sum + 28.0 * large.len() as f32 <= avail {
+            let left = avail - short_sum;
+            let large_sum: f32 = large.iter().sum();
+            let base = 28.0 * large.len() as f32;
+            return min
+                .iter()
+                .zip(&short)
+                .map(|(m, s)| {
+                    if *s {
+                        *m
+                    } else {
+                        28.0 + (left - base) * (m - 28.0) / (large_sum - base)
+                    }
+                })
+                .collect();
         }
         // Reserve a readable floor per column FIRST, then share what's left
         // proportionally. Guarantees sum == avail (no horizontal overflow)
@@ -1391,6 +1458,55 @@ mod tests {
             })
             .fold(0.0f32, f32::max);
         assert!(widest > 400.0, "table did not expand: {widest}");
+    }
+
+    #[test]
+    fn short_header_column_keeps_min_content() {
+        // Regression: the 28px floor cap squeezed the Status column below
+        // its longest word while long-token columns kept the width.
+        let cols = distribute(&[58.0, 210.0, 180.0], &[58.0, 420.0, 360.0], 320.0);
+        assert!((cols[0] - 58.0).abs() < 0.01, "status col {cols:?}");
+        assert!((cols.iter().sum::<f32>() - 320.0).abs() < 0.01, "{cols:?}");
+        assert!(cols[1] >= 28.0 && cols[2] >= 28.0, "{cols:?}");
+    }
+
+    #[test]
+    fn status_header_not_split_mid_word() {
+        let o = lay(
+            "<table cellpadding=\"8\"><tr><th>Status</th><th>Sender</th><th>Subject</th></tr>\
+             <tr><td>OK</td><td>someone.with.a.long.address@example-domain.com</td>\
+             <td>averylongunbreakablesubjecttokenhere</td></tr></table>",
+            340.0,
+        );
+        let whole = o
+            .cmds
+            .iter()
+            .any(|c| matches!(c, Cmd::Text { text, .. } if text.trim() == "Status"));
+        assert!(whole, "Status split: {}", texts(&o));
+    }
+
+    #[test]
+    fn fixed_width_cell_grows_to_min_content() {
+        // Regression: GitHub declares width:24px on the Status header;
+        // treating that as a cap split the word into Stat/us.
+        let o = lay(
+            "<table width=\"598\"><tr>\
+             <th style=\"width:24px;padding:16px 0 16px 16px;font-size:14px\">Status</th>\
+             <th style=\"width:100%;padding:16px;font-size:14px\">Job</th>\
+             <th style=\"padding:16px;font-size:14px\">Annotations</th></tr>\
+             <tr><td style=\"padding:16px\">x</td>\
+             <td style=\"padding:16px\">Release build windows-x86_64 succeeded in five minutes</td>\
+             <td style=\"padding:16px\">1</td></tr></table>",
+            630.0,
+        );
+        assert!(
+            o.cmds.iter().any(|c| matches!(
+                c,
+                Cmd::Text { text, .. } if text.contains("Status")
+            )),
+            "Status header split: {:?}",
+            texts(&o)
+        );
     }
 
     #[test]
