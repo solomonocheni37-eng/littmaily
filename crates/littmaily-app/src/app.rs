@@ -2,7 +2,7 @@
 use crate::config::{self, Config};
 use crate::core::{
     self, Core,
-    events::{BodyView, Cmd, DraftView, Ev, MailAction, OutboxView},
+    events::{BodyView, CalendarView, Cmd, ContactBookView, ContactView, DraftView, Ev, EventView, MailAction, OutboxView},
 };
 use crate::motion::fx::Fx;
 use crate::motion::governor::RepaintGovernor;
@@ -16,6 +16,7 @@ use crate::render::{
 };
 use crate::theme;
 use crate::ui::compose::Compose;
+use crate::ui::dav::{ContactEditor, DavMode, EventEditor};
 use crate::ui::inbox::{add_flag, del_flag, is_starred, is_unread};
 use crate::ui::toasts::{self, Toasts};
 use std::collections::{HashMap, HashSet};
@@ -111,6 +112,21 @@ pub struct App {
     pub(crate) drafts_mode: bool,
     pub(crate) outbox: Vec<OutboxView>,
     pub(crate) outbox_mode: bool,
+    pub(crate) dav_mode: DavMode,
+    pub(crate) calendars: Vec<CalendarView>,
+    pub(crate) events: Vec<EventView>,
+    pub(crate) books: Vec<ContactBookView>,
+    pub(crate) contacts: Vec<ContactView>,
+    pub(crate) dav_status: String,
+    pub(crate) dav_busy: bool,
+    pub(crate) dav_write_pending: bool,
+    pub(crate) contact_query: String,
+    pub(crate) selected_event: Option<i64>,
+    pub(crate) selected_contact: Option<i64>,
+    pub(crate) event_editor: Option<EventEditor>,
+    pub(crate) contact_editor: Option<ContactEditor>,
+    pub(crate) confirm_delete_event: bool,
+    pub(crate) confirm_delete_contact: bool,
     pub(crate) compose: Option<Compose>,
     pub(crate) textures: HashMap<String, egui::TextureHandle>,
     pub(crate) images: HashMap<String, egui::TextureHandle>,
@@ -220,6 +236,21 @@ impl App {
             drafts_mode: false,
             outbox: vec![],
             outbox_mode: false,
+            dav_mode: DavMode::Mail,
+            calendars: vec![],
+            events: vec![],
+            books: vec![],
+            contacts: vec![],
+            dav_status: String::new(),
+            dav_busy: false,
+            dav_write_pending: false,
+            contact_query: String::new(),
+            selected_event: None,
+            selected_contact: None,
+            event_editor: None,
+            contact_editor: None,
+            confirm_delete_event: false,
+            confirm_delete_contact: false,
             compose: None,
             textures: HashMap::new(),
             images: HashMap::new(),
@@ -320,14 +351,27 @@ impl App {
         self.drafts_mode = false;
         self.outbox_mode = false;
         self.outbox.clear();
+        self.dav_mode = DavMode::Mail;
+        self.calendars.clear();
+        self.events.clear();
+        self.books.clear();
+        self.contacts.clear();
+        self.dav_status.clear();
+        self.dav_busy = false;
+        self.event_editor = None;
+        self.contact_editor = None;
+        self.selected_event = None;
+        self.selected_contact = None;
         self.reset_list();
         self.core.send(Cmd::Mailboxes(id.clone()));
         self.core.send(Cmd::Outbox(id.clone()));
+        self.core.send(Cmd::DavData(id.clone()));
         self.load_page(true);
     }
 
     pub(crate) fn select_mailbox(&mut self, name: String) {
         self.mailbox = name;
+        self.dav_mode = DavMode::Mail;
         self.drafts_mode = false;
         self.outbox_mode = false;
         self.reset_list();
@@ -335,6 +379,7 @@ impl App {
     }
 
     pub(crate) fn open_drafts(&mut self) {
+        self.dav_mode = DavMode::Mail;
         self.drafts_mode = true;
         self.outbox_mode = false;
         self.searching = false;
@@ -349,6 +394,7 @@ impl App {
     }
 
     pub(crate) fn open_outbox(&mut self) {
+        self.dav_mode = DavMode::Mail;
         self.outbox_mode = true;
         self.drafts_mode = false;
         self.searching = false;
@@ -359,6 +405,25 @@ impl App {
         self.picked.clear();
         if let Some(a) = self.selected.clone() {
             self.core.send(Cmd::Outbox(a));
+        }
+    }
+
+
+    pub(crate) fn open_calendar(&mut self) {
+        self.dav_mode = DavMode::Calendar;
+        self.read_mode = false;
+        self.contact_editor = None;
+        if let Some(a) = self.selected.clone() {
+            self.core.send(Cmd::DavData(a));
+        }
+    }
+
+    pub(crate) fn open_contacts(&mut self) {
+        self.dav_mode = DavMode::Contacts;
+        self.read_mode = false;
+        self.event_editor = None;
+        if let Some(a) = self.selected.clone() {
+            self.core.send(Cmd::DavData(a));
         }
     }
 
@@ -407,7 +472,7 @@ impl App {
 
     pub(crate) fn search_server(&mut self) {
         let q = self.search.trim().to_string();
-        if q.is_empty() || self.searching || self.drafts_mode || self.outbox_mode {
+        if q.is_empty() || self.searching || self.drafts_mode || self.outbox_mode || self.dav_mode != DavMode::Mail {
             return;
         }
         if self.mailbox.starts_with("__") {
@@ -872,6 +937,60 @@ impl App {
                         self.core.send(Cmd::Outbox(a));
                     }
                 }
+                Ev::DavData {
+                    account,
+                    calendars,
+                    events,
+                    books,
+                    contacts,
+                } => {
+                    if self.selected.as_deref() == Some(&account) {
+                        self.calendars = calendars;
+                        self.events = events;
+                        self.books = books;
+                        self.contacts = contacts;
+                        if !self
+                            .events
+                            .iter()
+                            .any(|e| Some(e.id) == self.selected_event)
+                        {
+                            self.selected_event = None;
+                        }
+                        if !self
+                            .contacts
+                            .iter()
+                            .any(|c| Some(c.id) == self.selected_contact)
+                        {
+                            self.selected_contact = None;
+                        }
+                    }
+                }
+                Ev::DavStatus {
+                    account,
+                    busy,
+                    message,
+                } => {
+                    if self.selected.as_deref() == Some(&account) {
+                        self.dav_busy = busy;
+                        self.dav_status = message;
+                        if !busy {
+                            self.dav_write_pending = false;
+                        }
+                    }
+                }
+                Ev::DavDone { account, message } => {
+                    if self.selected.as_deref() == Some(&account) {
+                        self.dav_busy = false;
+                        self.dav_write_pending = false;
+                        self.dav_status = message.clone();
+                        self.event_editor = None;
+                        self.contact_editor = None;
+                        self.confirm_delete_event = false;
+                        self.confirm_delete_contact = false;
+                        self.toasts
+                            .push(message, timing::LIVELY_SPRING * 6, None);
+                    }
+                }
                 Ev::Outbox(items) => self.outbox = items,
                 Ev::Drafts(d) => self.drafts = d,
                 Ev::DraftSaved(id) => {
@@ -1129,7 +1248,7 @@ impl eframe::App for App {
             }
         }
 
-        if !typing && self.setup.is_none() && !self.settings_open {
+        if !typing && self.setup.is_none() && !self.settings_open && self.dav_mode == DavMode::Mail {
             let (down, up, open, esc, arch, del, star, unread, comp, rep, fwd, foc, back) = ctx
                 .input(|i| {
                     (
@@ -1329,8 +1448,12 @@ impl eframe::App for App {
 
         self.draw_status_bar(ctx);
         self.draw_sidebar(ctx);
-        self.draw_list(ctx, now);
-        self.draw_reader(ctx, now);
+        if self.dav_mode == DavMode::Mail {
+            self.draw_list(ctx, now);
+            self.draw_reader(ctx, now);
+        } else {
+            self.draw_dav(ctx);
+        }
         self.draw_compose(ctx);
         self.draw_setup(ctx, screen);
         self.draw_settings(ctx, screen);

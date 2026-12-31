@@ -2,6 +2,7 @@
 //! Talks to the egui thread via channels only; never blocks the UI.
 
 pub mod avatars;
+pub mod dav_parse;
 pub mod events;
 pub mod imap_ops;
 pub mod mime;
@@ -592,6 +593,146 @@ async fn handle(
             let items = outbox_views(&pool, &account).await;
             emit(&ui, &ctx, Ev::Outbox(items));
         }
+        Cmd::DavData(account) => {
+            emit_dav_data(&pool, &ui, &ctx, &account).await;
+        }
+        Cmd::DavSync(account) => {
+            emit(
+                &ui,
+                &ctx,
+                Ev::DavStatus {
+                    account: account.clone(),
+                    busy: true,
+                    message: "Syncing calendar and contacts…".into(),
+                },
+            );
+            match load_account(&pool, &account).await {
+                None => emit(
+                    &ui,
+                    &ctx,
+                    Ev::DavStatus {
+                        account,
+                        busy: false,
+                        message: "Account not found".into(),
+                    },
+                ),
+                Some(acc) => {
+                    let result = workers::dav_sync_account(&pool, &acc).await;
+                    emit_dav_data(&pool, &ui, &ctx, &account).await;
+                    emit(
+                        &ui,
+                        &ctx,
+                        Ev::DavStatus {
+                            account,
+                            busy: false,
+                            message: match result {
+                                Ok(m) => m,
+                                Err(e) => e,
+                            },
+                        },
+                    );
+                }
+            }
+        }
+        Cmd::SaveEvent {
+            account,
+            calendar_id,
+            calendar_url,
+            uid,
+            etag,
+            url,
+            raw,
+            summary,
+            start,
+            end,
+            all_day,
+            location,
+            description,
+        } => {
+            let result = if summary.trim().is_empty() {
+                Err("Give the event a title.".to_string())
+            } else if end <= start {
+                Err("The event must end after it starts.".to_string())
+            } else {
+                match load_account(&pool, &account).await {
+                    None => Err("Account not found".to_string()),
+                    Some(acc) => {
+                        workers::dav_save_event(
+                            &pool,
+                            &acc,
+                            calendar_id,
+                            &calendar_url,
+                            uid,
+                            etag,
+                            url,
+                            raw,
+                            &summary,
+                            start,
+                            end,
+                            all_day,
+                            &location,
+                            &description,
+                        )
+                        .await
+                    }
+                }
+            };
+            finish_dav_write(&pool, &ui, &ctx, account, result).await;
+        }
+        Cmd::DeleteEvent {
+            account,
+            calendar_id,
+            url,
+            etag,
+        } => {
+            let result = match load_account(&pool, &account).await {
+                None => Err("Account not found".to_string()),
+                Some(acc) => workers::dav_delete_event(&pool, &acc, calendar_id, &url, &etag).await,
+            };
+            finish_dav_write(&pool, &ui, &ctx, account, result).await;
+        }
+        Cmd::SaveContact {
+            account,
+            book_id,
+            book_url,
+            uid,
+            etag,
+            url,
+            raw,
+            name,
+            emails,
+            phones,
+            org,
+            note,
+        } => {
+            let result = if name.trim().is_empty() && emails.is_empty() {
+                Err("Give the contact a name or an email.".to_string())
+            } else {
+                match load_account(&pool, &account).await {
+                    None => Err("Account not found".to_string()),
+                    Some(acc) => {
+                        workers::dav_save_contact(
+                            &pool, &acc, book_id, &book_url, uid, etag, url, raw, &name, &emails,
+                            &phones, &org, &note,
+                        )
+                        .await
+                    }
+                }
+            };
+            finish_dav_write(&pool, &ui, &ctx, account, result).await;
+        }
+        Cmd::DeleteContact {
+            account,
+            book_id,
+            url,
+            etag,
+        } => {
+            let result = match load_account(&pool, &account).await {
+                None => Err("Account not found".to_string()),
+                Some(acc) => workers::dav_delete_contact(&pool, &acc, book_id, &url, &etag).await,
+            };
+            finish_dav_write(&pool, &ui, &ctx, account, result).await;
+        }
         Cmd::PickFiles => {
             if let Some(files) = rfd::AsyncFileDialog::new().pick_files().await {
                 let mut out = vec![];
@@ -872,7 +1013,52 @@ async fn handle(
     let _ = map;
 }
 
-async fn account(pool: &sqlx::SqlitePool, id: &str) -> Option<storage::models::Account> {
+async fn emit_dav_data(
+    pool: &sqlx::SqlitePool,
+    ui: &std::sync::mpsc::Sender<Ev>,
+    ctx: &egui::Context,
+    account: &str,
+) {
+    let (calendars, events, books, contacts) = workers::dav_data(pool, account).await;
+    emit(
+        ui,
+        ctx,
+        Ev::DavData {
+            account: account.to_string(),
+            calendars,
+            events,
+            books,
+            contacts,
+        },
+    );
+}
+
+async fn finish_dav_write(
+    pool: &sqlx::SqlitePool,
+    ui: &std::sync::mpsc::Sender<Ev>,
+    ctx: &egui::Context,
+    account: String,
+    result: Result<String, String>,
+) {
+    emit_dav_data(pool, ui, ctx, &account).await;
+    match result {
+        Ok(message) => emit(ui, ctx, Ev::DavDone { account, message }),
+        Err(e) => {
+            emit(
+                ui,
+                ctx,
+                Ev::DavStatus {
+                    account,
+                    busy: false,
+                    message: e.clone(),
+                },
+            );
+            emit(ui, ctx, Ev::Error(e));
+        }
+    }
+}
+
+async fn load_account(pool: &sqlx::SqlitePool, id: &str) -> Option<storage::models::Account> {
     AccountRepository::new(pool)
         .get_by_id(id)
         .await
@@ -891,7 +1077,7 @@ async fn sync_now(
         emit(ui, ctx, Ev::Synced(0));
         return;
     }
-    let Some(acc) = account(pool, &acc_id).await else {
+    let Some(acc) = load_account(pool, &acc_id).await else {
         emit(ui, ctx, Ev::Error("Account not found".into()));
         return;
     };
@@ -996,7 +1182,7 @@ async fn search_server(
         );
         return;
     }
-    let Some(acc) = account(pool, &acc_id).await else {
+    let Some(acc) = load_account(pool, &acc_id).await else {
         emit(ui, ctx, Ev::Error("Account not found".into()));
         return;
     };
@@ -1104,7 +1290,7 @@ async fn backfill(
         emit(ui, ctx, Ev::Synced(0));
         return;
     }
-    let Some(acc) = account(pool, &acc_id).await else {
+    let Some(acc) = load_account(pool, &acc_id).await else {
         return;
     };
     let _ = MailboxRepository::new(pool)
@@ -1191,7 +1377,7 @@ async fn snippets(
     if uids.is_empty() || mailbox.starts_with("__") {
         return;
     }
-    let Some(acc) = account(pool, &acc_id).await else {
+    let Some(acc) = load_account(pool, &acc_id).await else {
         return;
     };
     let mut lease = match lease(&lanes().bulk, &acc).await {
@@ -1279,7 +1465,7 @@ async fn open_body(
             }
         }
     }
-    let Some(acc) = account(pool, &acc_id).await else {
+    let Some(acc) = load_account(pool, &acc_id).await else {
         emit(
             ui,
             ctx,
@@ -1498,10 +1684,12 @@ pub async fn apply_action(
             let _ = mr.delete_by_uid(acc_id, mailbox, uid).await;
         }
         MailAction::Archive => {
-            let _ = mr.move_to_mailbox(acc_id, mailbox, &archive_dest, uid).await;
+            let _ = mr
+                .move_to_mailbox(acc_id, mailbox, &archive_dest, uid)
+                .await;
         }
     }
-    let Some(acc) = account(pool, acc_id).await else {
+    let Some(acc) = load_account(pool, acc_id).await else {
         return;
     };
     let queue = || async {

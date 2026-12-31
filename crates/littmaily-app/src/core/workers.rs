@@ -1,12 +1,15 @@
 //! Background loops: IMAP IDLE sync manager, outbox (10s undo-send, retry cap 5),
 //! offline action retry, CalDAV/CardDAV, pruner + blob GC.
+use super::dav_parse;
+use super::events::{CalendarView, ContactBookView, ContactView, Ev, EventView};
 use super::pool::{lanes, lease};
-use super::{WorkerMap, events::Ev, mime, session};
+use super::{WorkerMap, mime, session};
 use email_core::oauth::{Credentials, FileStore};
 use email_core::sync_worker::{SyncCommand, SyncEvent, SyncWorker};
 use sqlx::SqlitePool;
 use std::collections::HashSet;
 use storage::blob::BlobStore;
+use storage::models::Account;
 use storage::repository::*;
 use tokio::sync::{broadcast, mpsc};
 use tokio::time::{Duration, sleep};
@@ -564,27 +567,167 @@ async fn discover_dav(domain: &str, service: &str) -> Option<String> {
     None
 }
 
-async fn dav_loop(pool: SqlitePool, ui: std::sync::mpsc::Sender<Ev>, ctx: egui::Context) {
-    loop {
-        for acc in AccountRepository::new(&pool)
-            .list_all()
+pub async fn dav_data(
+    pool: &SqlitePool,
+    account: &str,
+) -> (
+    Vec<CalendarView>,
+    Vec<EventView>,
+    Vec<ContactBookView>,
+    Vec<ContactView>,
+) {
+    let cal_repo = CalendarRepository::new(pool);
+    let contact_repo = ContactRepository::new(pool);
+    let mut calendars = Vec::new();
+    let mut events = Vec::new();
+    for cal in cal_repo
+        .get_calendars_for_account(account)
+        .await
+        .unwrap_or_default()
+    {
+        calendars.push(CalendarView {
+            id: cal.id,
+            name: if cal.display_name.trim().is_empty() {
+                "Calendar".to_string()
+            } else {
+                cal.display_name.clone()
+            },
+            url: cal.url.clone(),
+        });
+        for e in cal_repo
+            .get_events_for_calendar(cal.id)
             .await
             .unwrap_or_default()
         {
-            let domain = acc
-                .email
-                .split('@')
-                .nth(1)
-                .unwrap_or(&acc.imap_host)
-                .to_string();
-            let Ok(pw) = session::get_password(&acc.id, "imap") else {
+            if e.ical_data.trim().is_empty() {
                 continue;
-            };
-            if let Some(url) = discover_dav(&domain, "caldav").await {
-                if let Ok(client) = caldav::CalDavClient::new(&url, &acc.email, &pw) {
-                    let engine = caldav::SyncEngine::new(client);
-                    let repo = CalendarRepository::new(&pool);
-                    if let Ok(cals) = engine.discover_full_chain(&url).await {
+            }
+            let p = dav_parse::parse_event(&e.ical_data);
+            events.push(EventView {
+                id: e.id,
+                calendar_id: cal.id,
+                calendar_name: calendars.last().map(|c| c.name.clone()).unwrap_or_default(),
+                uid: e.uid,
+                etag: e.etag,
+                url: e.url,
+                summary: p.summary,
+                start: p.start,
+                end: p.end,
+                all_day: p.all_day,
+                location: p.location,
+                description: p.description,
+                recurring: p.recurring,
+                raw: e.ical_data,
+            });
+        }
+    }
+    let mut books = Vec::new();
+    let mut contacts = Vec::new();
+    for book in contact_repo
+        .get_address_books_for_account(account)
+        .await
+        .unwrap_or_default()
+    {
+        books.push(ContactBookView {
+            id: book.id,
+            name: if book.display_name.trim().is_empty() {
+                "Contacts".to_string()
+            } else {
+                book.display_name.clone()
+            },
+            url: book.url.clone(),
+        });
+        for c in contact_repo
+            .get_contacts_for_address_book(book.id)
+            .await
+            .unwrap_or_default()
+        {
+            if c.vcard_data.trim().is_empty() {
+                continue;
+            }
+            let p = dav_parse::parse_contact(&c.vcard_data);
+            contacts.push(ContactView {
+                id: c.id,
+                book_id: book.id,
+                book_name: books.last().map(|b| b.name.clone()).unwrap_or_default(),
+                uid: c.uid,
+                etag: c.etag,
+                url: c.url,
+                name: p.name,
+                emails: p.emails,
+                phones: p.phones,
+                org: p.org,
+                note: p.note,
+                raw: c.vcard_data,
+            });
+        }
+    }
+    (calendars, events, books, contacts)
+}
+
+fn dav_domain(acc: &Account) -> String {
+    acc.email
+        .split('@')
+        .nth(1)
+        .unwrap_or(&acc.imap_host)
+        .to_string()
+}
+
+async fn dav_password(acc: &Account) -> Result<String, String> {
+    let id = acc.id.clone();
+    tokio::task::spawn_blocking(move || session::get_password(&id, "imap"))
+        .await
+        .map_err(|e| format!("Keyring task failed: {e}"))?
+        .map_err(|_| "No stored password for this account.".to_string())
+}
+
+fn absolutize(base: &str, url: &str) -> String {
+    if url.starts_with("http://") || url.starts_with("https://") {
+        return url.to_string();
+    }
+    if let Some(path) = url.strip_prefix('/') {
+        let mut parts = base.splitn(4, '/');
+        let scheme = parts.next().unwrap_or("https:");
+        let _empty = parts.next();
+        let host = parts.next().unwrap_or("");
+        if !host.is_empty() {
+            return format!("{scheme}//{host}/{path}");
+        }
+    }
+    format!(
+        "{}/{}",
+        base.trim_end_matches('/'),
+        url.trim_start_matches('/')
+    )
+}
+
+fn dav_missing_message(domain: &str, kind: &str) -> String {
+    if domain == "gmail.com" || domain == "googlemail.com" {
+        "Gmail calendar and contacts need Google OAuth for DAV, which is not wired yet".to_string()
+    } else {
+        format!("No {kind} server found for {domain}")
+    }
+}
+
+pub async fn dav_sync_account(pool: &SqlitePool, acc: &Account) -> Result<String, String> {
+    let domain = dav_domain(acc);
+    let pw = dav_password(acc).await?;
+    let mut errors: Vec<String> = Vec::new();
+    let mut synced_any = false;
+
+    match discover_dav(&domain, "caldav").await {
+        None => errors.push(dav_missing_message(&domain, "CalDAV")),
+        Some(url) => match caldav::CalDavClient::new(&url, &acc.email, &pw) {
+            Err(e) => errors.push(format!("CalDAV: {e}")),
+            Ok(client) => {
+                let engine = caldav::SyncEngine::new(client);
+                let repo = CalendarRepository::new(pool);
+                match engine.discover_full_chain(&url).await {
+                    Err(e) => errors.push(format!("CalDAV discovery failed: {e}")),
+                    Ok(cals) if cals.is_empty() => {
+                        errors.push("CalDAV server returned no calendars".to_string())
+                    }
+                    Ok(cals) => {
                         for c in cals {
                             let old = repo
                                 .get_calendars_for_account(&acc.id)
@@ -592,45 +735,58 @@ async fn dav_loop(pool: SqlitePool, ui: std::sync::mpsc::Sender<Ev>, ctx: egui::
                                 .ok()
                                 .and_then(|v| v.into_iter().find(|x| x.url == c.url))
                                 .and_then(|x| x.sync_token);
-                            if let Ok((changed, deleted, token)) =
-                                engine.sync_collection(&c, old.as_deref()).await
-                            {
-                                let id = repo
-                                    .upsert_calendar(
-                                        &acc.id,
-                                        &c.url,
-                                        &c.display_name,
-                                        c.ctag.as_deref(),
-                                        Some(&token),
-                                    )
-                                    .await
-                                    .map(|x| x.id)
-                                    .unwrap_or(0);
-                                for e in changed {
-                                    let _ = repo
-                                        .upsert_event(
-                                            id,
-                                            &e.uid,
-                                            &e.etag,
-                                            &e.url,
-                                            &e.ical_data,
-                                            None,
+                            match engine.sync_collection(&c, old.as_deref()).await {
+                                Err(e) => errors.push(format!("Calendar {}: {e}", c.display_name)),
+                                Ok((changed, deleted, token)) => {
+                                    synced_any = true;
+                                    let id = repo
+                                        .upsert_calendar(
+                                            &acc.id,
+                                            &c.url,
+                                            &c.display_name,
+                                            c.ctag.as_deref(),
+                                            Some(&token),
                                         )
-                                        .await;
-                                }
-                                for h in deleted {
-                                    let _ = repo.delete_event_by_url(id, &h).await;
+                                        .await
+                                        .map(|x| x.id)
+                                        .unwrap_or(0);
+                                    for e in changed {
+                                        let _ = repo
+                                            .upsert_event(
+                                                id,
+                                                &e.uid,
+                                                &e.etag,
+                                                &e.url,
+                                                &e.ical_data,
+                                                None,
+                                            )
+                                            .await;
+                                    }
+                                    for h in deleted {
+                                        let _ = repo.delete_event_by_url(id, &h).await;
+                                    }
                                 }
                             }
                         }
                     }
                 }
             }
-            if let Some(url) = discover_dav(&domain, "carddav").await {
-                if let Ok(client) = carddav::CardDavClient::new(&url, &acc.email, &pw) {
-                    let engine = carddav::SyncEngine::new(client);
-                    let repo = ContactRepository::new(&pool);
-                    if let Ok(books) = engine.discover_full_chain(&url).await {
+        },
+    }
+
+    match discover_dav(&domain, "carddav").await {
+        None => errors.push(dav_missing_message(&domain, "CardDAV")),
+        Some(url) => match carddav::CardDavClient::new(&url, &acc.email, &pw) {
+            Err(e) => errors.push(format!("CardDAV: {e}")),
+            Ok(client) => {
+                let engine = carddav::SyncEngine::new(client);
+                let repo = ContactRepository::new(pool);
+                match engine.discover_full_chain(&url).await {
+                    Err(e) => errors.push(format!("CardDAV discovery failed: {e}")),
+                    Ok(books) if books.is_empty() => {
+                        errors.push("CardDAV server returned no address books".to_string())
+                    }
+                    Ok(books) => {
                         for b in books {
                             let old = repo
                                 .get_address_books_for_account(&acc.id)
@@ -638,43 +794,281 @@ async fn dav_loop(pool: SqlitePool, ui: std::sync::mpsc::Sender<Ev>, ctx: egui::
                                 .ok()
                                 .and_then(|v| v.into_iter().find(|x| x.url == b.url))
                                 .and_then(|x| x.sync_token);
-                            if let Ok((changed, deleted, token)) =
-                                engine.sync_collection(&b, old.as_deref()).await
-                            {
-                                let id = repo
-                                    .upsert_address_book(
-                                        &acc.id,
-                                        &b.url,
-                                        &b.display_name,
-                                        b.ctag.as_deref(),
-                                        Some(&token),
-                                    )
-                                    .await
-                                    .map(|x| x.id)
-                                    .unwrap_or(0);
-                                for c in changed {
-                                    let _ = repo
-                                        .upsert_contact(
-                                            id,
-                                            &c.uid,
-                                            &c.etag,
-                                            &c.url,
-                                            &c.vcard_data,
-                                            None,
-                                        )
-                                        .await;
+                            match engine.sync_collection(&b, old.as_deref()).await {
+                                Err(e) => {
+                                    errors.push(format!("Address book {}: {e}", b.display_name))
                                 }
-                                for h in deleted {
-                                    let _ = repo.delete_contact_by_url(id, &h).await;
+                                Ok((changed, deleted, token)) => {
+                                    synced_any = true;
+                                    let id = repo
+                                        .upsert_address_book(
+                                            &acc.id,
+                                            &b.url,
+                                            &b.display_name,
+                                            b.ctag.as_deref(),
+                                            Some(&token),
+                                        )
+                                        .await
+                                        .map(|x| x.id)
+                                        .unwrap_or(0);
+                                    for c in changed {
+                                        let _ = repo
+                                            .upsert_contact(
+                                                id,
+                                                &c.uid,
+                                                &c.etag,
+                                                &c.url,
+                                                &c.vcard_data,
+                                                None,
+                                            )
+                                            .await;
+                                    }
+                                    for h in deleted {
+                                        let _ = repo.delete_contact_by_url(id, &h).await;
+                                    }
                                 }
                             }
                         }
                     }
                 }
             }
+        },
+    }
+
+    errors.dedup();
+    if synced_any {
+        let (cals, events, books, contacts) = dav_data(pool, &acc.id).await;
+        let mut msg = format!(
+            "Synced {} calendar(s) · {} event(s) · {} address book(s) · {} contact(s)",
+            cals.len(),
+            events.len(),
+            books.len(),
+            contacts.len()
+        );
+        if !errors.is_empty() {
+            msg.push_str(" · ");
+            msg.push_str(&errors.join("; "));
         }
-        let _ = &ui;
-        let _ = &ctx;
+        Ok(msg)
+    } else if errors.is_empty() {
+        Err("Calendar/contacts sync found nothing to sync.".to_string())
+    } else {
+        Err(errors.join("; "))
+    }
+}
+
+fn new_dav_uid() -> String {
+    format!(
+        "littmaily-{}-{:x}",
+        chrono::Utc::now().timestamp_millis(),
+        rand::random::<u64>()
+    )
+}
+
+fn dav_write_error(kind: &str, err: String) -> String {
+    if err.contains("412") {
+        format!("{kind} changed on the server. Sync and try again.")
+    } else if err.contains("401") || err.contains("403") {
+        format!(
+            "{kind} save was rejected ({err}). This provider may need OAuth or an app password for DAV."
+        )
+    } else {
+        format!("{kind} save failed: {err}")
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn dav_save_event(
+    pool: &SqlitePool,
+    acc: &Account,
+    calendar_id: i64,
+    calendar_url: &str,
+    uid: Option<String>,
+    etag: Option<String>,
+    url: Option<String>,
+    raw: Option<String>,
+    summary: &str,
+    start: i64,
+    end: i64,
+    all_day: bool,
+    location: &str,
+    description: &str,
+) -> Result<String, String> {
+    let uid = uid.unwrap_or_else(new_dav_uid);
+    let body = match raw.as_deref() {
+        Some(raw) => dav_parse::update_event(
+            raw,
+            &uid,
+            summary,
+            start,
+            end,
+            all_day,
+            location,
+            description,
+        ),
+        None => dav_parse::build_event(&uid, summary, start, end, all_day, location, description),
+    };
+    let target =
+        url.unwrap_or_else(|| format!("{}/{}.ics", calendar_url.trim_end_matches('/'), uid));
+    let domain = dav_domain(acc);
+    let base = discover_dav(&domain, "caldav")
+        .await
+        .ok_or_else(|| format!("No CalDAV server found for {domain}"))?;
+    let pw = dav_password(acc).await?;
+    let client = caldav::CalDavClient::new(&base, &acc.email, &pw)
+        .map_err(|e| dav_write_error("Event", e.to_string()))?;
+    let match_etag = etag.as_deref().filter(|e| *e != "local");
+    client
+        .put(&absolutize(&base, &target), &body, match_etag)
+        .await
+        .map_err(|e| dav_write_error("Event", e.to_string()))?;
+    let _ = CalendarRepository::new(pool)
+        .upsert_event(
+            calendar_id,
+            &uid,
+            etag.as_deref().unwrap_or("local"),
+            &target,
+            &body,
+            None,
+        )
+        .await;
+    let _ = dav_sync_account(pool, acc).await;
+    Ok("Event saved".to_string())
+}
+
+pub async fn dav_delete_event(
+    pool: &SqlitePool,
+    acc: &Account,
+    calendar_id: i64,
+    url: &str,
+    etag: &str,
+) -> Result<String, String> {
+    let domain = dav_domain(acc);
+    let base = discover_dav(&domain, "caldav")
+        .await
+        .ok_or_else(|| format!("No CalDAV server found for {domain}"))?;
+    let pw = dav_password(acc).await?;
+    let client = caldav::CalDavClient::new(&base, &acc.email, &pw)
+        .map_err(|e| dav_write_error("Event", e.to_string()))?;
+    let match_etag = if etag == "local" { None } else { Some(etag) };
+    match client.delete(&absolutize(&base, url), match_etag).await {
+        Ok(()) => {}
+        Err(e) if e.to_string().contains("404") => {}
+        Err(e) => return Err(dav_write_error("Event", e.to_string())),
+    }
+    let _ = CalendarRepository::new(pool)
+        .delete_event_by_url(calendar_id, url)
+        .await;
+    let _ = dav_sync_account(pool, acc).await;
+    Ok("Event deleted".to_string())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn dav_save_contact(
+    pool: &SqlitePool,
+    acc: &Account,
+    book_id: i64,
+    book_url: &str,
+    uid: Option<String>,
+    etag: Option<String>,
+    url: Option<String>,
+    raw: Option<String>,
+    name: &str,
+    emails: &[String],
+    phones: &[String],
+    org: &str,
+    note: &str,
+) -> Result<String, String> {
+    let uid = uid.unwrap_or_else(new_dav_uid);
+    let body = match raw.as_deref() {
+        Some(raw) => dav_parse::update_contact(raw, &uid, name, emails, phones, org, note),
+        None => dav_parse::build_contact(&uid, name, emails, phones, org, note),
+    };
+    let target = url.unwrap_or_else(|| format!("{}/{}.vcf", book_url.trim_end_matches('/'), uid));
+    let domain = dav_domain(acc);
+    let base = discover_dav(&domain, "carddav")
+        .await
+        .ok_or_else(|| format!("No CardDAV server found for {domain}"))?;
+    let pw = dav_password(acc).await?;
+    let client = carddav::CardDavClient::new(&base, &acc.email, &pw)
+        .map_err(|e| dav_write_error("Contact", e.to_string()))?;
+    let match_etag = etag.as_deref().filter(|e| *e != "local");
+    client
+        .put(&absolutize(&base, &target), &body, match_etag)
+        .await
+        .map_err(|e| dav_write_error("Contact", e.to_string()))?;
+    let _ = ContactRepository::new(pool)
+        .upsert_contact(
+            book_id,
+            &uid,
+            etag.as_deref().unwrap_or("local"),
+            &target,
+            &body,
+            None,
+        )
+        .await;
+    let _ = dav_sync_account(pool, acc).await;
+    Ok("Contact saved".to_string())
+}
+
+pub async fn dav_delete_contact(
+    pool: &SqlitePool,
+    acc: &Account,
+    book_id: i64,
+    url: &str,
+    etag: &str,
+) -> Result<String, String> {
+    let domain = dav_domain(acc);
+    let base = discover_dav(&domain, "carddav")
+        .await
+        .ok_or_else(|| format!("No CardDAV server found for {domain}"))?;
+    let pw = dav_password(acc).await?;
+    let client = carddav::CardDavClient::new(&base, &acc.email, &pw)
+        .map_err(|e| dav_write_error("Contact", e.to_string()))?;
+    let match_etag = if etag == "local" { None } else { Some(etag) };
+    match client.delete(&absolutize(&base, url), match_etag).await {
+        Ok(()) => {}
+        Err(e) if e.to_string().contains("404") => {}
+        Err(e) => return Err(dav_write_error("Contact", e.to_string())),
+    }
+    let _ = ContactRepository::new(pool)
+        .delete_contact_by_url(book_id, url)
+        .await;
+    let _ = dav_sync_account(pool, acc).await;
+    Ok("Contact deleted".to_string())
+}
+
+async fn dav_loop(pool: SqlitePool, ui: std::sync::mpsc::Sender<Ev>, ctx: egui::Context) {
+    loop {
+        for acc in AccountRepository::new(&pool)
+            .list_all()
+            .await
+            .unwrap_or_default()
+        {
+            if let Ok(message) = dav_sync_account(&pool, &acc).await {
+                let (calendars, events, books, contacts) = dav_data(&pool, &acc.id).await;
+                emit(
+                    &ui,
+                    &ctx,
+                    Ev::DavData {
+                        account: acc.id.clone(),
+                        calendars,
+                        events,
+                        books,
+                        contacts,
+                    },
+                );
+                emit(
+                    &ui,
+                    &ctx,
+                    Ev::DavStatus {
+                        account: acc.id.clone(),
+                        busy: false,
+                        message,
+                    },
+                );
+            }
+        }
         sleep(Duration::from_secs(15 * 60)).await;
     }
 }

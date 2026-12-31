@@ -133,6 +133,54 @@ impl MailAction {
     }
 }
 
+#[derive(Clone)]
+pub struct CalendarView {
+    pub id: i64,
+    pub name: String,
+    pub url: String,
+}
+
+#[derive(Clone)]
+pub struct EventView {
+    pub id: i64,
+    pub calendar_id: i64,
+    pub calendar_name: String,
+    pub uid: String,
+    pub etag: String,
+    pub url: String,
+    pub summary: String,
+    pub start: Option<i64>,
+    pub end: Option<i64>,
+    pub all_day: bool,
+    pub location: String,
+    pub description: String,
+    pub recurring: bool,
+    pub raw: String,
+}
+
+#[derive(Clone)]
+pub struct ContactBookView {
+    pub id: i64,
+    pub name: String,
+    pub url: String,
+}
+
+#[derive(Clone)]
+pub struct ContactView {
+    pub id: i64,
+    pub book_id: i64,
+    pub book_name: String,
+    pub uid: String,
+    pub etag: String,
+    pub url: String,
+    pub name: String,
+    pub emails: Vec<String>,
+    pub phones: Vec<String>,
+    pub org: String,
+    pub note: String,
+    pub raw: String,
+}
+
 pub enum Cmd {
     RefreshAccounts,
     Mailboxes(String),
@@ -241,6 +289,49 @@ pub enum Cmd {
         account: String,
         window: String,
     },
+    DavData(String),
+    DavSync(String),
+    SaveEvent {
+        account: String,
+        calendar_id: i64,
+        calendar_url: String,
+        uid: Option<String>,
+        etag: Option<String>,
+        url: Option<String>,
+        raw: Option<String>,
+        summary: String,
+        start: i64,
+        end: i64,
+        all_day: bool,
+        location: String,
+        description: String,
+    },
+    DeleteEvent {
+        account: String,
+        calendar_id: i64,
+        url: String,
+        etag: String,
+    },
+    SaveContact {
+        account: String,
+        book_id: i64,
+        book_url: String,
+        uid: Option<String>,
+        etag: Option<String>,
+        url: Option<String>,
+        raw: Option<String>,
+        name: String,
+        emails: Vec<String>,
+        phones: Vec<String>,
+        org: String,
+        note: String,
+    },
+    DeleteContact {
+        account: String,
+        book_id: i64,
+        url: String,
+        etag: String,
+    },
 }
 
 pub enum Ev {
@@ -343,4 +434,20 @@ pub enum Ev {
     Fatal(String),
     Error(String),
     Info(String),
+    DavData {
+        account: String,
+        calendars: Vec<CalendarView>,
+        events: Vec<EventView>,
+        books: Vec<ContactBookView>,
+        contacts: Vec<ContactView>,
+    },
+    DavStatus {
+        account: String,
+        busy: bool,
+        message: String,
+    },
+    DavDone {
+        account: String,
+        message: String,
+    },
 }

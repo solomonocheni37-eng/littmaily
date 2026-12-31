@@ -1,6 +1,7 @@
 //! Sacred email UX. Dense, virtualized, keyboard-first. Both power modes run
 //! IDENTICAL layouts/shortcuts/features — only motion differs (locked).
 pub mod compose;
+pub mod dav;
 pub mod inbox;
 pub mod overlays;
 pub mod reader;

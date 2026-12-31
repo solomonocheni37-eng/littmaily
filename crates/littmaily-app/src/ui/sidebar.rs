@@ -1,6 +1,7 @@
 //! Sidebar: accounts + mailboxes as post-office pigeonholes.
 //! Heights and click actions match the previous egui::Button version.
 use crate::app::App;
+use crate::ui::dav::DavMode;
 use crate::theme;
 
 #[derive(Clone, Copy)]
@@ -13,6 +14,8 @@ enum SlotMarker {
     Spam,
     Starred,
     Folder,
+    Calendar,
+    Contacts,
 }
 
 fn marker_for(name: &str) -> SlotMarker {
@@ -130,6 +133,56 @@ fn draw_marker(p: &egui::Painter, center: egui::Pos2, marker: SlotMarker, color:
                 theme::GOLD,
                 egui::Stroke::NONE,
             ));
+        }
+        SlotMarker::Calendar => {
+            let body = egui::Rect::from_center_size(center, egui::vec2(14.0, 13.0));
+            p.rect_stroke(body, 1.5, stroke, egui::StrokeKind::Inside);
+            p.line_segment(
+                [
+                    egui::pos2(body.left(), body.top() + 4.0),
+                    egui::pos2(body.right(), body.top() + 4.0),
+                ],
+                stroke,
+            );
+            p.line_segment(
+                [
+                    center + egui::vec2(-4.0, -8.0),
+                    center + egui::vec2(-4.0, -4.0),
+                ],
+                stroke,
+            );
+            p.line_segment(
+                [
+                    center + egui::vec2(4.0, -8.0),
+                    center + egui::vec2(4.0, -4.0),
+                ],
+                stroke,
+            );
+            p.circle_filled(center + egui::vec2(0.0, 2.0), 1.4, color);
+        }
+        SlotMarker::Contacts => {
+            p.circle_stroke(center + egui::vec2(0.0, -3.5), 3.5, stroke);
+            p.line_segment(
+                [
+                    center + egui::vec2(-6.0, 6.5),
+                    center + egui::vec2(-3.0, 2.0),
+                ],
+                stroke,
+            );
+            p.line_segment(
+                [
+                    center + egui::vec2(-3.0, 2.0),
+                    center + egui::vec2(3.0, 2.0),
+                ],
+                stroke,
+            );
+            p.line_segment(
+                [
+                    center + egui::vec2(3.0, 2.0),
+                    center + egui::vec2(6.0, 6.5),
+                ],
+                stroke,
+            );
         }
         SlotMarker::Folder => {
             let body =
@@ -388,7 +441,7 @@ impl App {
                         });
                         for mb in boxes {
                             let sel =
-                                !self.drafts_mode && !self.outbox_mode && self.mailbox == mb.name;
+                                self.dav_mode == DavMode::Mail && !self.drafts_mode && !self.outbox_mode && self.mailbox == mb.name;
                             let display = theme::mailbox_display(&mb.name);
                             if mailbox_slot(
                                 ui,
@@ -407,7 +460,7 @@ impl App {
                             ui.id().with("local-drafts"),
                             "Local drafts",
                             "Local drafts",
-                            self.drafts_mode,
+                            self.dav_mode == DavMode::Mail && self.drafts_mode,
                             SlotMarker::Draft,
                             0,
                         ) {
@@ -418,7 +471,7 @@ impl App {
                             ui.id().with("local-outbox"),
                             "Outbox",
                             "Queued and failed sends",
-                            self.outbox_mode,
+                            self.dav_mode == DavMode::Mail && self.outbox_mode,
                             SlotMarker::Sent,
                             self.outbox.len() as i64,
                         ) {
@@ -431,7 +484,7 @@ impl App {
                             ("__ARCHIVE__", "Archive"),
                             ("__SPAM__", "Spam"),
                         ] {
-                            let sel = !self.drafts_mode && !self.outbox_mode && self.mailbox == id;
+                            let sel = self.dav_mode == DavMode::Mail && !self.drafts_mode && !self.outbox_mode && self.mailbox == id;
                             let tooltip = format!("Smart view · {id}");
                             if mailbox_slot(
                                 ui,
@@ -444,6 +497,30 @@ impl App {
                             ) {
                                 self.select_mailbox(id.to_string());
                             }
+                        }
+                        ui.add_space(10.0);
+                        theme::section_label(ui, "CALENDAR & CONTACTS");
+                        if mailbox_slot(
+                            ui,
+                            ui.id().with("dav-calendar"),
+                            "Calendar",
+                            "Calendar agenda",
+                            self.dav_mode == DavMode::Calendar,
+                            SlotMarker::Calendar,
+                            self.events.len() as i64,
+                        ) {
+                            self.open_calendar();
+                        }
+                        if mailbox_slot(
+                            ui,
+                            ui.id().with("dav-contacts"),
+                            "Contacts",
+                            "Contacts",
+                            self.dav_mode == DavMode::Contacts,
+                            SlotMarker::Contacts,
+                            self.contacts.len() as i64,
+                        ) {
+                            self.open_contacts();
                         }
                         ui.add_space(14.0);
                     });
