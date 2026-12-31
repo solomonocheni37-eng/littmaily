@@ -45,18 +45,32 @@ pub fn parse_mime(raw_mime: &[u8]) -> Result<ParsedEmail, MimeError> {
                 if let Some(first) = list.first() {
                     let name = first.name.as_deref();
                     let email = first.address.as_deref().unwrap_or("");
-                    if let Some(n) = name { format!("{} <{}>", n, email) } else { email.to_string() }
-                } else { String::new() }
+                    if let Some(n) = name {
+                        format!("{} <{}>", n, email)
+                    } else {
+                        email.to_string()
+                    }
+                } else {
+                    String::new()
+                }
             }
             Address::Group(groups) => {
-                if let Some(first_group) = groups.first() { first_group.name.as_deref().unwrap_or("Group").to_string() } else { String::new() }
+                if let Some(first_group) = groups.first() {
+                    first_group.name.as_deref().unwrap_or("Group").to_string()
+                } else {
+                    String::new()
+                }
             }
         })
         .unwrap_or_default();
 
     let text_body = message.body_text(0).map(|s| s.to_string());
     let html_body = message.body_html(0).map(|s| s.to_string());
-    let threading = crate::threading::ThreadingFields::from_mime_message(&message, subject.as_deref(), raw_mime);
+    let threading = crate::threading::ThreadingFields::from_mime_message(
+        &message,
+        subject.as_deref(),
+        raw_mime,
+    );
 
     let mut attachments = Vec::new();
     let mut seen_cids = HashSet::new();
@@ -64,32 +78,49 @@ pub fn parse_mime(raw_mime: &[u8]) -> Result<ParsedEmail, MimeError> {
     let html_body_ids = message.html_body.clone();
 
     for (part_id, part) in message.parts.iter().enumerate() {
-        if part.is_multipart() || part.is_message() { continue; }
+        if part.is_multipart() || part.is_message() {
+            continue;
+        }
 
         let content_id = part.content_id().map(|s| {
             let s_str = s.to_string();
-            s_str.trim_matches(|c: char| c == '<' || c == '>' || c == '"' || c == '\'' || c.is_whitespace()).to_string()
+            s_str
+                .trim_matches(|c: char| {
+                    c == '<' || c == '>' || c == '"' || c == '\'' || c.is_whitespace()
+                })
+                .to_string()
         });
 
         // Deduplicate inline images: if an image is referenced multiple times via CID,
         // only extract it once to avoid bloating the attachment list.
         if let Some(cid) = &content_id {
-            if !cid.is_empty() && !seen_cids.insert(cid.clone()) { continue; }
+            if !cid.is_empty() && !seen_cids.insert(cid.clone()) {
+                continue;
+            }
         }
 
         let filename = part.attachment_name().map(|s| s.to_string());
         let is_main_body = text_body_ids.contains(&part_id) || html_body_ids.contains(&part_id);
-        if is_main_body && content_id.is_none() && filename.is_none() { continue; }
+        if is_main_body && content_id.is_none() && filename.is_none() {
+            continue;
+        }
 
         if filename.is_some() || content_id.is_some() {
-            let mime_type = part.content_type()
+            let mime_type = part
+                .content_type()
                 .map(|ct| format!("{}/{}", ct.ctype(), ct.subtype().unwrap_or("octet-stream")))
                 .unwrap_or_else(|| "application/octet-stream".to_string());
             let content = part.contents().to_vec();
             let size = content.len();
-            if size > 0 {
+            if size > 0 || filename.is_some() {
                 // Push directly without hash deduplication
-                attachments.push(ExtractedAttachment { filename, mime_type, size, content, content_id });
+                attachments.push(ExtractedAttachment {
+                    filename,
+                    mime_type,
+                    size,
+                    content,
+                    content_id,
+                });
             }
         }
     }

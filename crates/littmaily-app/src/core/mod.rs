@@ -10,7 +10,7 @@ pub mod remote;
 pub mod session;
 pub mod workers;
 
-use events::{AttView, BodyView, Cmd, DraftView, Ev, MailAction};
+use events::{AttView, BodyView, Cmd, DraftView, Ev, MailAction, OutboxView};
 use futures::StreamExt;
 use pool::{BODY_TIMEOUT, NET_TIMEOUT, SYNC_BATCH, lanes, lease};
 use std::collections::HashMap;
@@ -18,7 +18,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use storage::blob::BlobStore;
 use storage::repository::{
-    AccountRepository, MailboxRepository, MessageRepository, OutboxRepository,
+    AccountRepository, ContactRepository, MailboxRepository, MessageRepository, OutboxRepository,
     PendingActionRepository,
 };
 use tokio::sync::mpsc;
@@ -60,6 +60,28 @@ fn stop_worker(map: &WorkerMap, account: &str) {
         let _ = tx.try_send(email_core::sync_worker::SyncCommand::Shutdown);
         handle.abort();
     }
+}
+
+async fn outbox_views(pool: &sqlx::SqlitePool, account: &str) -> Vec<OutboxView> {
+    OutboxRepository::new(pool)
+        .list_outbox(account)
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .map(|m| {
+            let to: Vec<String> = serde_json::from_str(&m.envelope_to).unwrap_or_default();
+            OutboxView {
+                id: m.id,
+                to: to.join(", "),
+                subject: m.subject.unwrap_or_default(),
+                status: m.status,
+                retry_count: m.retry_count,
+                last_error: m.last_error,
+                created: m.created_at,
+                scheduled_for: m.scheduled_for,
+            }
+        })
+        .collect()
 }
 
 pub fn spawn(ctx: egui::Context) -> Core {
@@ -337,14 +359,24 @@ async fn handle(
                     return;
                 }
             };
-            let raw = mime::build_mime(&acc.email, &to, &cc, &subject, &body, &atts);
-            let mut all = to.clone();
-            all.extend(cc);
-            all.extend(bcc);
+            let to = mime::normalize_recipient_list(&to);
+            let cc = mime::normalize_recipient_list(&cc);
+            let bcc = mime::normalize_recipient_list(&bcc);
+            let invalid = mime::invalid_recipients(&to, &cc, &bcc);
+            if !invalid.is_empty() {
+                emit(
+                    &ui,
+                    &ctx,
+                    Ev::Error(format!("Invalid recipient: {}", invalid.join(", "))),
+                );
+                return;
+            }
+            let all = mime::envelope_recipients(&to, &cc, &bcc);
             if all.is_empty() {
                 emit(&ui, &ctx, Ev::Error("No recipients".into()));
                 return;
             }
+            let raw = mime::build_mime(&acc.email, &to, &cc, &subject, &body, &atts);
             let scheduled = chrono::Utc::now().timestamp() + 10;
             let repo = OutboxRepository::new(&pool);
             match repo
@@ -372,29 +404,86 @@ async fn handle(
             let _ = OutboxRepository::new(&pool).cancel_scheduled(id).await;
             emit(&ui, &ctx, Ev::Info("Send cancelled".into()));
         }
+        Cmd::RecipientSuggestions { account, query } => {
+            let q = query.trim().to_lowercase();
+            let mut items: Vec<events::RecipientSuggestion> = Vec::new();
+            if q.len() >= 2 {
+                let mut push = |name: String, email: String| {
+                    if !mime::valid_email(&email)
+                        || (!email.to_lowercase().contains(&q) && !name.to_lowercase().contains(&q))
+                    {
+                        return;
+                    }
+                    if let Some(existing) = items
+                        .iter_mut()
+                        .find(|x| x.email.eq_ignore_ascii_case(&email))
+                    {
+                        if existing.name.is_empty() {
+                            existing.name = name;
+                        }
+                    } else if items.len() < 8 {
+                        items.push(events::RecipientSuggestion { name, email });
+                    }
+                };
+                for vcard in ContactRepository::new(&pool)
+                    .vcard_candidates(&account, &q, 50)
+                    .await
+                    .unwrap_or_default()
+                {
+                    for (name, email) in mime::suggestions_from_vcard(&vcard) {
+                        push(name, email);
+                    }
+                }
+                for (to_json, bcc_json) in OutboxRepository::new(&pool)
+                    .recipient_history(&account, 100)
+                    .await
+                    .unwrap_or_default()
+                {
+                    for json in [Some(to_json), bcc_json].into_iter().flatten() {
+                        let emails: Vec<String> = serde_json::from_str(&json).unwrap_or_default();
+                        for email in emails {
+                            push(String::new(), email);
+                        }
+                    }
+                }
+                for raw in MessageRepository::new(&pool)
+                    .sender_candidates(&account, &q, 50)
+                    .await
+                    .unwrap_or_default()
+                {
+                    if let Some((name, email)) = mime::suggestion_from_sender(&raw) {
+                        push(name, email);
+                    }
+                }
+            }
+            emit(&ui, &ctx, Ev::RecipientSuggestions { query, items });
+        }
         Cmd::SaveDraft {
             account,
             to,
+            cc,
+            bcc,
             subject,
             body,
+            atts,
             id,
         } => {
             let acc = match AccountRepository::new(&pool).get_by_id(&account).await {
                 Ok(Some(a)) => a,
                 _ => return,
             };
-            let tos: Vec<String> = to
-                .split(',')
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .collect();
-            let raw = mime::build_mime(&acc.email, &tos, &[], &subject, &body, &[]);
+            let tos = mime::split_recipients(&to);
+            let ccs = mime::split_recipients(&cc);
+            let bccs = mime::split_recipients(&bcc);
+            let envelope = mime::envelope_recipients(&tos, &ccs, &bccs);
+            let raw = mime::build_mime(&acc.email, &tos, &ccs, &subject, &body, &atts);
             match OutboxRepository::new(&pool)
                 .save_draft(
                     &account,
                     &raw,
                     &acc.email,
-                    &tos,
+                    &envelope,
+                    &bccs,
                     Some(&subject),
                     Some(&body),
                     id,
@@ -413,10 +502,41 @@ async fn handle(
             let drafts = rows
                 .into_iter()
                 .map(|m| {
-                    let to: Vec<String> = serde_json::from_str(&m.envelope_to).unwrap_or_default();
+                    let envelope: Vec<String> =
+                        serde_json::from_str(&m.envelope_to).unwrap_or_default();
+                    let bcc: Vec<String> = m
+                        .bcc
+                        .as_deref()
+                        .and_then(|j| serde_json::from_str(j).ok())
+                        .unwrap_or_default();
+                    let to =
+                        mime::draft_header_recipients(&m.raw_mime, "to").unwrap_or_else(|| {
+                            envelope
+                                .iter()
+                                .filter(|a| !bcc.iter().any(|b| b.eq_ignore_ascii_case(a)))
+                                .cloned()
+                                .collect()
+                        });
+                    let cc = mime::draft_header_recipients(&m.raw_mime, "cc").unwrap_or_default();
+                    let atts = email_core::mime_parser::parse_mime(&m.raw_mime)
+                        .map(|parsed| {
+                            parsed
+                                .attachments
+                                .into_iter()
+                                .map(|a| events::OutAttach {
+                                    name: a.filename.unwrap_or_else(|| "attachment".into()),
+                                    mime: a.mime_type,
+                                    bytes: a.content,
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
                     DraftView {
                         id: m.id,
                         to: to.join(", "),
+                        cc: cc.join(", "),
+                        bcc: bcc.join(", "),
+                        atts,
                         subject: m.subject.unwrap_or_default(),
                         body: m.body.unwrap_or_default(),
                         created: m.created_at,
@@ -427,6 +547,50 @@ async fn handle(
         }
         Cmd::DeleteDraft(id) => {
             let _ = OutboxRepository::new(&pool).delete_draft(id).await;
+        }
+        Cmd::Outbox(account) => {
+            let items = outbox_views(&pool, &account).await;
+            emit(&ui, &ctx, Ev::Outbox(items));
+        }
+        Cmd::RetryOutbox { account, id } => {
+            let ok = OutboxRepository::new(&pool)
+                .retry_now(id)
+                .await
+                .unwrap_or(false);
+            emit(
+                &ui,
+                &ctx,
+                Ev::Info(
+                    if ok {
+                        "Retry queued"
+                    } else {
+                        "That message is already sending or gone"
+                    }
+                    .into(),
+                ),
+            );
+            let items = outbox_views(&pool, &account).await;
+            emit(&ui, &ctx, Ev::Outbox(items));
+        }
+        Cmd::CancelOutbox { account, id } => {
+            let ok = OutboxRepository::new(&pool)
+                .cancel_outbox(id)
+                .await
+                .unwrap_or(false);
+            emit(
+                &ui,
+                &ctx,
+                Ev::Info(
+                    if ok {
+                        "Outbox message cancelled"
+                    } else {
+                        "That message is already sending or gone"
+                    }
+                    .into(),
+                ),
+            );
+            let items = outbox_views(&pool, &account).await;
+            emit(&ui, &ctx, Ev::Outbox(items));
         }
         Cmd::PickFiles => {
             if let Some(files) = rfd::AsyncFileDialog::new().pick_files().await {
@@ -1297,6 +1461,18 @@ pub async fn apply_action(
     uid: i32,
     action: MailAction,
 ) {
+    let archive_dest = if action == MailAction::Archive {
+        let boxes: Vec<(String, String)> = MailboxRepository::new(pool)
+            .list_for_account(acc_id)
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .map(|m| (m.name, m.attributes))
+            .collect();
+        workers::pick_archive(&boxes).unwrap_or_else(|| "Archive".to_string())
+    } else {
+        "Archive".to_string()
+    };
     let mr = MessageRepository::new(pool);
     match action {
         MailAction::Read | MailAction::Unread | MailAction::Star | MailAction::Unstar => {
@@ -1322,7 +1498,7 @@ pub async fn apply_action(
             let _ = mr.delete_by_uid(acc_id, mailbox, uid).await;
         }
         MailAction::Archive => {
-            let _ = mr.move_to_mailbox(acc_id, mailbox, "Archive", uid).await;
+            let _ = mr.move_to_mailbox(acc_id, mailbox, &archive_dest, uid).await;
         }
     }
     let Some(acc) = account(pool, acc_id).await else {
@@ -1330,7 +1506,16 @@ pub async fn apply_action(
     };
     let queue = || async {
         let _ = PendingActionRepository::new(pool)
-            .queue_action(acc_id, mailbox, uid, action.as_str(), None)
+            .queue_action(
+                acc_id,
+                mailbox,
+                uid,
+                action.as_str(),
+                match action {
+                    MailAction::Archive => Some(archive_dest.as_str()),
+                    _ => None,
+                },
+            )
             .await;
     };
     match lease(&lanes().actions, &acc).await {
@@ -1359,7 +1544,7 @@ pub async fn apply_action(
                 }
                 MailAction::Delete => email_core::delete_message(sess, mailbox, uid as u32).await,
                 MailAction::Archive => {
-                    email_core::move_message(sess, mailbox, "Archive", uid as u32).await
+                    email_core::move_message(sess, mailbox, &archive_dest, uid as u32).await
                 }
             };
             if r.is_err() {

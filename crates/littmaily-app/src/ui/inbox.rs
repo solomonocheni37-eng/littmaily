@@ -38,7 +38,12 @@ fn list_empty_state(ui: &mut egui::Ui, title: &str, subtitle: &str) {
         );
         let inner = theme::stamp_frame(p, stamp, theme::PANEL);
         theme::envelope_glyph(p, inner.shrink(10.0), theme::GOLD);
-        theme::postmark_ring(p, stamp.right_top() - egui::vec2(2.0, 2.0), 8.0, theme::MINT);
+        theme::postmark_ring(
+            p,
+            stamp.right_top() - egui::vec2(2.0, 2.0),
+            8.0,
+            theme::MINT,
+        );
         theme::brass_bar(
             p,
             egui::Rect::from_center_size(
@@ -57,7 +62,6 @@ fn list_empty_state(ui: &mut egui::Ui, title: &str, subtitle: &str) {
         ui.label(egui::RichText::new(subtitle).size(12.0).color(theme::DIM));
     });
 }
-
 
 impl App {
     pub(crate) fn rows(&self) -> Vec<usize> {
@@ -106,7 +110,6 @@ impl App {
         }
         v
     }
-
 
     // ---------- message row (painter-drawn, fixed height, ellipsized) ----------
     pub(crate) fn draw_row(
@@ -454,12 +457,14 @@ impl App {
             if self.focus_t > 0.995 {
                 return;
             }
-            let title = if self.drafts_mode {
+            let title = if self.outbox_mode {
+                "Outbox".to_string()
+            } else if self.drafts_mode {
                 "Local drafts".to_string()
             } else {
                 theme::mailbox_display(&self.mailbox)
             };
-            let unread = if self.drafts_mode {
+            let unread = if self.drafts_mode || self.outbox_mode {
                 0
             } else {
                 self.mailboxes
@@ -469,12 +474,14 @@ impl App {
                     .unwrap_or(0)
             };
             let mut parts: Vec<String> = Vec::new();
-            if self.drafts_mode {
+            if self.outbox_mode {
+                parts.push(format!("{} queued or failed", self.outbox.len()));
+            } else if self.drafts_mode {
                 parts.push(format!("{} draft(s)", self.drafts.len()));
             } else if self.mailbox.starts_with("__") {
                 parts.push("Smart view".to_string());
             }
-            if self.unread_only && !self.drafts_mode {
+            if self.unread_only && !self.drafts_mode && !self.outbox_mode {
                 parts.push("Unread only".to_string());
             }
             if self.loading {
@@ -495,11 +502,9 @@ impl App {
             } else {
                 subtitle.clone()
             };
-            let (header_rect, header_resp) = ui.allocate_exact_size(
-                egui::vec2(ui.available_width(), 40.0),
-                egui::Sense::hover(),
-            );
-            if !self.drafts_mode && title != self.mailbox {
+            let (header_rect, header_resp) = ui
+                .allocate_exact_size(egui::vec2(ui.available_width(), 40.0), egui::Sense::hover());
+            if !self.drafts_mode && !self.outbox_mode && title != self.mailbox {
                 header_resp.on_hover_text(&self.mailbox);
             }
             {
@@ -540,8 +545,16 @@ impl App {
                 if list_button(
                     ui,
                     "Unread",
-                    if self.unread_only { theme::MINT } else { theme::SURFACE },
-                    if self.unread_only { theme::NIGHT } else { theme::MUTED },
+                    if self.unread_only {
+                        theme::MINT
+                    } else {
+                        theme::SURFACE
+                    },
+                    if self.unread_only {
+                        theme::NIGHT
+                    } else {
+                        theme::MUTED
+                    },
                     self.unread_only,
                 )
                 .on_hover_text("Show unread only")
@@ -551,7 +564,11 @@ impl App {
                 }
                 if list_button(
                     ui,
-                    if self.oldest_first { "Oldest" } else { "Newest" },
+                    if self.oldest_first {
+                        "Oldest"
+                    } else {
+                        "Newest"
+                    },
                     theme::SURFACE,
                     theme::MUTED,
                     false,
@@ -566,50 +583,54 @@ impl App {
                         ui.allocate_exact_size(egui::vec2(18.0, 18.0), egui::Sense::hover());
                     theme::postmark_ring(ui.painter(), ring.center(), 7.0, theme::MINT);
                 }
-                if !self.drafts_mode {
-                let visible_ids: Vec<i64> = self
-                    .rows()
-                    .iter()
-                    .filter_map(|&i| self.messages.get(i).map(|m| m.id))
-                    .collect();
-                if !visible_ids.is_empty() {
-                    let all_picked = visible_ids.iter().all(|id| self.picked.contains(id));
-                    if list_button(
-                        ui,
-                        if all_picked { "Clear" } else { "Select" },
-                        theme::SURFACE,
-                        theme::MUTED,
-                        false,
-                    )
-                    .on_hover_text(if all_picked {
-                        "Clear visible selection"
-                    } else {
-                        "Select visible messages"
-                    })
-                    .clicked()
-                    {
-                        if all_picked {
-                            for id in visible_ids {
-                                self.picked.remove(&id);
-                            }
+                if !self.drafts_mode && !self.outbox_mode {
+                    let visible_ids: Vec<i64> = self
+                        .rows()
+                        .iter()
+                        .filter_map(|&i| self.messages.get(i).map(|m| m.id))
+                        .collect();
+                    if !visible_ids.is_empty() {
+                        let all_picked = visible_ids.iter().all(|id| self.picked.contains(id));
+                        if list_button(
+                            ui,
+                            if all_picked { "Clear" } else { "Select" },
+                            theme::SURFACE,
+                            theme::MUTED,
+                            false,
+                        )
+                        .on_hover_text(if all_picked {
+                            "Clear visible selection"
                         } else {
-                            for id in visible_ids {
-                                self.picked.insert(id);
+                            "Select visible messages"
+                        })
+                        .clicked()
+                        {
+                            if all_picked {
+                                for id in visible_ids {
+                                    self.picked.remove(&id);
+                                }
+                            } else {
+                                for id in visible_ids {
+                                    self.picked.insert(id);
+                                }
                             }
                         }
                     }
                 }
-            }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if list_button(ui, "Sync", theme::SURFACE_HI, theme::PAPER, false)
-                        .on_hover_text(if self.drafts_mode {
+                        .on_hover_text(if self.outbox_mode {
+                            "Refresh outbox"
+                        } else if self.drafts_mode {
                             "Refresh local drafts"
                         } else {
                             "Sync this mailbox"
                         })
                         .clicked()
                     {
-                        if self.drafts_mode {
+                        if self.outbox_mode {
+                            self.open_outbox();
+                        } else if self.drafts_mode {
                             self.open_drafts();
                         } else {
                             self.sync_now();
@@ -683,60 +704,202 @@ impl App {
                     ui.add_space(8.0);
                 }
             }
-            if !self.drafts_mode && !self.picked.is_empty() {
-            egui::Frame::new()
-                .fill(theme::PANEL)
-                .corner_radius(10.0)
-                .inner_margin(egui::Margin::symmetric(10, 8))
-                .stroke(egui::Stroke::new(1.0_f32, theme::SURFACE_HI))
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        let (bar, _) =
-                            ui.allocate_exact_size(egui::vec2(4.0, 28.0), egui::Sense::hover());
-                        ui.painter().rect_filled(bar, 2.0, theme::GOLD);
-                        ui.label(
-                            egui::RichText::new(format!("{} selected", self.picked.len()))
-                                .size(12.5)
-                                .strong()
-                                .color(theme::PAPER),
-                        );
-                        ui.with_layout(
-                            egui::Layout::right_to_left(egui::Align::Center),
-                            |ui| {
-                                if list_button(ui, "Clear", theme::SURFACE, theme::MUTED, false)
-                                    .clicked()
-                                {
-                                    self.picked.clear();
-                                }
-                                if list_button(ui, "Delete", theme::SURFACE, theme::CORAL, false)
+            if !self.drafts_mode && !self.outbox_mode && !self.picked.is_empty() {
+                egui::Frame::new()
+                    .fill(theme::PANEL)
+                    .corner_radius(10.0)
+                    .inner_margin(egui::Margin::symmetric(10, 8))
+                    .stroke(egui::Stroke::new(1.0_f32, theme::SURFACE_HI))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            let (bar, _) =
+                                ui.allocate_exact_size(egui::vec2(4.0, 28.0), egui::Sense::hover());
+                            ui.painter().rect_filled(bar, 2.0, theme::GOLD);
+                            ui.label(
+                                egui::RichText::new(format!("{} selected", self.picked.len()))
+                                    .size(12.5)
+                                    .strong()
+                                    .color(theme::PAPER),
+                            );
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if list_button(ui, "Clear", theme::SURFACE, theme::MUTED, false)
+                                        .clicked()
+                                    {
+                                        self.picked.clear();
+                                    }
+                                    if list_button(
+                                        ui,
+                                        "Delete",
+                                        theme::SURFACE,
+                                        theme::CORAL,
+                                        false,
+                                    )
                                     .on_hover_text("X")
                                     .clicked()
-                                {
-                                    let ids: Vec<i64> = self.picked.iter().copied().collect();
-                                    self.triage(ids, MailAction::Delete, now, None);
-                                }
-                                if list_button(ui, "Unread", theme::SURFACE, theme::MUTED, false)
+                                    {
+                                        let ids: Vec<i64> = self.picked.iter().copied().collect();
+                                        self.triage(ids, MailAction::Delete, now, None);
+                                    }
+                                    if list_button(
+                                        ui,
+                                        "Unread",
+                                        theme::SURFACE,
+                                        theme::MUTED,
+                                        false,
+                                    )
                                     .on_hover_text("U")
                                     .clicked()
-                                {
-                                    let ids: Vec<i64> = self.picked.iter().copied().collect();
-                                    self.triage(ids, MailAction::Unread, now, None);
-                                }
-                                if list_button(ui, "Archive", theme::MINT, theme::NIGHT, true)
-                                    .on_hover_text("E")
-                                    .clicked()
-                                {
-                                    let ids: Vec<i64> = self.picked.iter().copied().collect();
-                                    self.triage(ids, MailAction::Archive, now, None);
-                                }
-                            },
-                        );
+                                    {
+                                        let ids: Vec<i64> = self.picked.iter().copied().collect();
+                                        self.triage(ids, MailAction::Unread, now, None);
+                                    }
+                                    if list_button(ui, "Archive", theme::MINT, theme::NIGHT, true)
+                                        .on_hover_text("E")
+                                        .clicked()
+                                    {
+                                        let ids: Vec<i64> = self.picked.iter().copied().collect();
+                                        self.triage(ids, MailAction::Archive, now, None);
+                                    }
+                                },
+                            );
+                        });
                     });
-                });
-            ui.add_space(8.0);
-        }
-        if self.drafts_mode {
-                let drafts = self.drafts.clone();
+                ui.add_space(8.0);
+            }
+            if self.outbox_mode {
+                let items = self.outbox.clone();
+                let mut retry_id: Option<i64> = None;
+                let mut cancel_id: Option<i64> = None;
+                let now_secs = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs() as i64)
+                    .unwrap_or(0);
+                egui::ScrollArea::vertical()
+                    .id_salt("outbox")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        if items.is_empty() {
+                            list_empty_state(
+                                ui,
+                                "Outbox clear",
+                                "Queued and failed sends will wait here",
+                            );
+                        }
+                        for item in &items {
+                            let accent = match item.status.as_str() {
+                                "failed" => theme::CORAL,
+                                "sending" => theme::GOLD,
+                                _ => theme::MINT,
+                            };
+                            egui::Frame::new()
+                                .fill(theme::PANEL)
+                                .corner_radius(10.0)
+                                .inner_margin(egui::Margin::same(10))
+                                .stroke(egui::Stroke::new(1.0_f32, theme::SURFACE))
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        let (stamp, _) = ui.allocate_exact_size(
+                                            egui::vec2(34.0, 34.0),
+                                            egui::Sense::hover(),
+                                        );
+                                        let inner =
+                                            theme::stamp_frame(ui.painter(), stamp, theme::PANEL);
+                                        theme::envelope_glyph(
+                                            ui.painter(),
+                                            inner.shrink(7.0),
+                                            accent,
+                                        );
+                                        ui.vertical(|ui| {
+                                            ui.set_width((ui.available_width() - 170.0).max(110.0));
+                                            ui.label(
+                                                egui::RichText::new(if item.subject.is_empty() {
+                                                    "(no subject)"
+                                                } else {
+                                                    &item.subject
+                                                })
+                                                .size(13.0)
+                                                .strong()
+                                                .color(theme::PAPER),
+                                            );
+                                            ui.label(
+                                                egui::RichText::new(if item.to.is_empty() {
+                                                    "no recipient"
+                                                } else {
+                                                    &item.to
+                                                })
+                                                .size(11.0)
+                                                .color(theme::MUTED),
+                                            );
+                                            ui.label(
+                                                egui::RichText::new(item.status_label(now_secs))
+                                                    .size(11.0)
+                                                    .strong()
+                                                    .color(accent),
+                                            );
+                                            if let Some(err) = &item.last_error {
+                                                let short: String = err.chars().take(90).collect();
+                                                ui.label(
+                                                    egui::RichText::new(short)
+                                                        .size(10.5)
+                                                        .color(theme::DIM),
+                                                )
+                                                .on_hover_text(err);
+                                            }
+                                        });
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                if item.status == "pending"
+                                                    || item.status == "failed"
+                                                {
+                                                    if list_button(
+                                                        ui,
+                                                        "Cancel",
+                                                        egui::Color32::TRANSPARENT,
+                                                        theme::CORAL,
+                                                        false,
+                                                    )
+                                                    .clicked()
+                                                    {
+                                                        cancel_id = Some(item.id);
+                                                    }
+                                                }
+                                                if item.status == "failed"
+                                                    && list_button(
+                                                        ui,
+                                                        "Retry",
+                                                        theme::MINT,
+                                                        theme::NIGHT,
+                                                        true,
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    retry_id = Some(item.id);
+                                                }
+                                            },
+                                        );
+                                    });
+                                });
+                            ui.add_space(6.0);
+                        }
+                    });
+                if let Some(id) = retry_id {
+                    if let Some(a) = self.selected.clone() {
+                        self.core.send(Cmd::RetryOutbox { account: a, id });
+                    }
+                }
+                if let Some(id) = cancel_id {
+                    if let Some(a) = self.selected.clone() {
+                        self.core.send(Cmd::CancelOutbox { account: a, id });
+                    }
+                }
+                return;
+            }
+
+            if self.drafts_mode {
+                let drafts = &self.drafts;
                 let mut open_d: Option<DraftView> = None;
                 let mut del_d: Option<i64> = None;
                 egui::ScrollArea::vertical()
@@ -746,7 +909,7 @@ impl App {
                         if drafts.is_empty() {
                             list_empty_state(ui, "No local drafts", "Saved drafts will wait here");
                         }
-                        for d in &drafts {
+                        for d in drafts {
                             egui::Frame::new()
                                 .fill(theme::PANEL)
                                 .corner_radius(10.0)
@@ -766,9 +929,7 @@ impl App {
                                             theme::GOLD,
                                         );
                                         ui.vertical(|ui| {
-                                            ui.set_width(
-                                                (ui.available_width() - 150.0).max(110.0),
-                                            );
+                                            ui.set_width((ui.available_width() - 150.0).max(110.0));
                                             ui.label(
                                                 egui::RichText::new(if d.subject.is_empty() {
                                                     "(no subject)"
@@ -824,9 +985,14 @@ impl App {
                 if let Some(d) = open_d {
                     let mut c = Compose::new();
                     c.to = d.to;
+                    c.cc = d.cc;
+                    c.bcc = d.bcc;
+                    c.atts = d.atts;
+                    c.show_cc = !c.cc.is_empty() || !c.bcc.is_empty();
                     c.subject = d.subject;
                     c.body = d.body;
                     c.draft_id = Some(d.id);
+                    c.saved_snapshot = Some(c.snapshot());
                     self.compose = Some(c);
                 }
                 if let Some(id) = del_d {
@@ -839,83 +1005,93 @@ impl App {
             let rows = self.rows();
             if rows.is_empty() {
                 let (title, subtitle) = if self.searching {
-            (
-                "Searching server…".to_string(),
-                format!("Looking for \"{}\" in this mailbox", self.search.trim()),
-            )
-        } else if self.server_query.is_some() && !self.search.trim().is_empty() {
-            (
-                "No server matches".to_string(),
-                if self.unread_only {
-                    "Server matches are hidden by unread-only".to_string()
+                    (
+                        "Searching server…".to_string(),
+                        format!("Looking for \"{}\" in this mailbox", self.search.trim()),
+                    )
+                } else if self.server_query.is_some() && !self.search.trim().is_empty() {
+                    (
+                        "No server matches".to_string(),
+                        if self.unread_only {
+                            "Server matches are hidden by unread-only".to_string()
+                        } else {
+                            format!("The server found nothing for \"{}\"", self.search.trim())
+                        },
+                    )
+                } else if self.loading {
+                    (
+                        "Loading letters…".to_string(),
+                        "Fetching the latest mail".to_string(),
+                    )
+                } else if !self.search.trim().is_empty() {
+                    (
+                        "No matches".to_string(),
+                        format!("No letters match \"{}\"", self.search.trim()),
+                    )
+                } else if self.unread_only {
+                    (
+                        "No unread letters".to_string(),
+                        "All caught up in this mailbox".to_string(),
+                    )
                 } else {
-                    format!("The server found nothing for \"{}\"", self.search.trim())
-                },
-            )
-        } else if self.loading {
-            (
-                "Loading letters…".to_string(),
-                "Fetching the latest mail".to_string(),
-            )
-        } else if !self.search.trim().is_empty() {
-            (
-                "No matches".to_string(),
-                format!("No letters match \"{}\"", self.search.trim()),
-            )
-        } else if self.unread_only {
-            (
-                "No unread letters".to_string(),
-                "All caught up in this mailbox".to_string(),
-            )
-        } else {
-            (
-                "Nothing here".to_string(),
-                "This mailbox is empty".to_string(),
-            )
-        };
-        list_empty_state(ui, &title, &subtitle);
-        if !self.loading && !self.search.trim().is_empty() {
-            ui.add_space(10.0);
-            ui.vertical_centered(|ui| {
-                let q = self.search.trim().to_string();
-                let already = self
-                    .server_query
-                    .as_deref()
-                    .is_some_and(|sq| sq.eq_ignore_ascii_case(&q));
-                if !already {
-                    let shown_q = if q.chars().count() > 24 {
-                        format!("{}…", q.chars().take(23).collect::<String>())
-                    } else {
-                        q.clone()
-                    };
-                    let label = format!("Search server for \"{shown_q}\"");
-                    if list_button(ui, &label, theme::MINT, theme::NIGHT, true).clicked() {
-                        self.search_server();
-                    }
-                    ui.add_space(8.0);
+                    (
+                        "Nothing here".to_string(),
+                        "This mailbox is empty".to_string(),
+                    )
+                };
+                list_empty_state(ui, &title, &subtitle);
+                if !self.loading && !self.search.trim().is_empty() {
+                    ui.add_space(10.0);
+                    ui.vertical_centered(|ui| {
+                        let q = self.search.trim().to_string();
+                        let already = self
+                            .server_query
+                            .as_deref()
+                            .is_some_and(|sq| sq.eq_ignore_ascii_case(&q));
+                        if !already {
+                            let shown_q = if q.chars().count() > 24 {
+                                format!("{}…", q.chars().take(23).collect::<String>())
+                            } else {
+                                q.clone()
+                            };
+                            let label = format!("Search server for \"{shown_q}\"");
+                            if list_button(ui, &label, theme::MINT, theme::NIGHT, true).clicked() {
+                                self.search_server();
+                            }
+                            ui.add_space(8.0);
+                        }
+                        if list_button(
+                            ui,
+                            "Clear filter",
+                            if already {
+                                theme::MINT
+                            } else {
+                                theme::SURFACE_HI
+                            },
+                            if already { theme::NIGHT } else { theme::PAPER },
+                            already,
+                        )
+                        .clicked()
+                        {
+                            self.clear_search();
+                            self.focus_search = true;
+                        }
+                    });
+                } else if !self.loading && self.unread_only {
+                    ui.add_space(10.0);
+                    ui.vertical_centered(|ui| {
+                        if list_button(ui, "Show all", theme::SURFACE_HI, theme::PAPER, false)
+                            .clicked()
+                        {
+                            self.unread_only = false;
+                        }
+                    });
                 }
-                if list_button(
-                    ui,
-                    "Clear filter",
-                    if already { theme::MINT } else { theme::SURFACE_HI },
-                    if already { theme::NIGHT } else { theme::PAPER },
-                    already,
-                )
-                .clicked()
+                if !self.loading
+                    && self.search.trim().is_empty()
+                    && self.selected.is_some()
+                    && !self.mailbox.starts_with("__")
                 {
-                    self.clear_search();
-                    self.focus_search = true;
-                }
-            });
-        } else if !self.loading && self.unread_only {
-            ui.add_space(10.0);
-            ui.vertical_centered(|ui| {
-                if list_button(ui, "Show all", theme::SURFACE_HI, theme::PAPER, false).clicked() {
-                    self.unread_only = false;
-                }
-            });
-        }
-                if !self.loading && self.search.trim().is_empty() && self.selected.is_some() && !self.mailbox.starts_with("__") {
                     ui.add_space(10.0);
                     ui.vertical_centered(|ui| {
                         if list_button(
@@ -1011,8 +1187,7 @@ impl App {
             if self.has_more && !self.loading {
                 ui.add_space(8.0);
                 ui.vertical_centered(|ui| {
-                    if list_button(ui, "Load older", theme::SURFACE, theme::MUTED, false)
-                        .clicked()
+                    if list_button(ui, "Load older", theme::SURFACE, theme::MUTED, false).clicked()
                     {
                         self.load_page(false);
                     }
@@ -1045,4 +1220,3 @@ pub(crate) fn del_flag(flags: &str, f: &str) -> String {
     v.retain(|x| x != f);
     serde_json::to_string(&v).unwrap_or_default()
 }
-

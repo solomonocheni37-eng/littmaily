@@ -4,6 +4,18 @@ use sqlx::SqlitePool;
 use std::collections::HashSet;
 use uuid::Uuid;
 
+fn like_pattern(query: &str) -> String {
+    let mut out = String::from("%");
+    for c in query.chars() {
+        if c == '%' || c == '_' || c == '\\' {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out.push('%');
+    out
+}
+
 pub struct AccountRepository<'a> {
     pool: &'a SqlitePool,
 }
@@ -188,13 +200,34 @@ impl<'a> MessageRepository<'a> {
         sqlx::query(
             "UPDATE messages SET snippet = ? WHERE account_id = ? AND mailbox_name = ? AND uid = ?",
         )
-            .bind(snippet)
-            .bind(account_id)
-            .bind(mailbox_name)
-            .bind(uid)
-            .execute(self.pool)
-            .await?;
+        .bind(snippet)
+        .bind(account_id)
+        .bind(mailbox_name)
+        .bind(uid)
+        .execute(self.pool)
+        .await?;
         Ok(())
+    }
+
+    pub async fn sender_candidates(
+        &self,
+        account_id: &str,
+        query: &str,
+        limit: i64,
+    ) -> Result<Vec<String>, sqlx::Error> {
+        sqlx::query_scalar(
+            "SELECT sender FROM messages
+             WHERE account_id = ? AND sender IS NOT NULL
+             AND sender LIKE ? ESCAPE '\\'
+             GROUP BY sender
+             ORDER BY MAX(date_timestamp) DESC
+             LIMIT ?",
+        )
+        .bind(account_id)
+        .bind(like_pattern(query))
+        .bind(limit)
+        .fetch_all(self.pool)
+        .await
     }
 
     pub async fn search_with_highlight(
@@ -309,12 +342,12 @@ ORDER BY date_timestamp DESC, id DESC LIMIT ?
         sqlx::query(
             "UPDATE messages SET flags = ? WHERE account_id = ? AND mailbox_name = ? AND uid = ?",
         )
-            .bind(&flags_json)
-            .bind(account_id)
-            .bind(mailbox_name)
-            .bind(uid)
-            .execute(self.pool)
-            .await?;
+        .bind(&flags_json)
+        .bind(account_id)
+        .bind(mailbox_name)
+        .bind(uid)
+        .execute(self.pool)
+        .await?;
         Ok(())
     }
 
@@ -362,6 +395,29 @@ ORDER BY date_timestamp DESC, id DESC LIMIT ?
     }
 }
 
+const OUTBOX_COLS: &str = "id, account_id, status, retry_count, last_error, raw_mime, envelope_from, envelope_to, subject, body, created_at, sent_at, scheduled_for, bcc, claimed_at";
+
+fn outbox_backoff_secs(retry_count: i32) -> i64 {
+    match retry_count {
+        1 => 30,
+        2 => 60,
+        3 => 120,
+        _ => 240,
+    }
+}
+
+fn action_backoff_secs(retry_count: i32) -> i64 {
+    match retry_count {
+        1 => 30,
+        2 => 60,
+        3 => 120,
+        4 => 240,
+        5 => 480,
+        6 => 960,
+        _ => 1800,
+    }
+}
+
 pub struct OutboxRepository<'a> {
     pool: &'a SqlitePool,
 }
@@ -387,7 +443,12 @@ impl<'a> OutboxRepository<'a> {
             .bind(account_id).bind(raw_mime).bind(envelope_from).bind(&to_json)
             .bind(subject).bind(body).bind(created_at).bind(scheduled_for)
             .execute(self.pool).await?;
-        sqlx::query_as::<_, OutboxMessage>("SELECT id, account_id, status, retry_count, last_error, raw_mime, envelope_from, envelope_to, subject, body, created_at, sent_at, scheduled_for FROM outbox WHERE account_id = ? ORDER BY id DESC LIMIT 1").bind(account_id).fetch_one(self.pool).await
+        sqlx::query_as::<_, OutboxMessage>(&format!(
+            "SELECT {OUTBOX_COLS} FROM outbox WHERE account_id = ? ORDER BY id DESC LIMIT 1"
+        ))
+        .bind(account_id)
+        .fetch_one(self.pool)
+        .await
     }
 
     pub async fn save_draft(
@@ -396,26 +457,105 @@ impl<'a> OutboxRepository<'a> {
         raw_mime: &[u8],
         envelope_from: &str,
         envelope_to: &[String],
+        bcc: &[String],
         subject: Option<&str>,
         body: Option<&str>,
         draft_id: Option<i64>,
     ) -> Result<OutboxMessage, sqlx::Error> {
         let to_json = serde_json::to_string(envelope_to).unwrap_or_else(|_| "[]".to_string());
+        let bcc_json = serde_json::to_string(bcc).unwrap_or_else(|_| "[]".to_string());
         let created_at = Utc::now().timestamp();
         if let Some(id) = draft_id {
-            sqlx::query("UPDATE outbox SET raw_mime = ?, envelope_to = ?, subject = ?, body = ? WHERE id = ? AND status = 'draft'").bind(raw_mime).bind(&to_json).bind(subject).bind(body).bind(id).execute(self.pool).await?;
-            return self.get_by_id(id).await;
+            let res = sqlx::query("UPDATE outbox SET raw_mime = ?, envelope_to = ?, bcc = ?, subject = ?, body = ? WHERE id = ? AND status = 'draft'")
+                .bind(raw_mime)
+                .bind(&to_json)
+                .bind(&bcc_json)
+                .bind(subject)
+                .bind(body)
+                .bind(id)
+                .execute(self.pool)
+                .await?;
+            if res.rows_affected() == 1 {
+                return self.get_by_id(id).await;
+            }
         }
-        sqlx::query("INSERT INTO outbox (account_id, raw_mime, envelope_from, envelope_to, subject, body, status, created_at) VALUES (?, ?, ?, ?, ?, ?, 'draft', ?)").bind(account_id).bind(raw_mime).bind(envelope_from).bind(&to_json).bind(subject).bind(body).bind(created_at).execute(self.pool).await?;
-        sqlx::query_as::<_, OutboxMessage>("SELECT id, account_id, status, retry_count, last_error, raw_mime, envelope_from, envelope_to, subject, body, created_at, sent_at, scheduled_for FROM outbox WHERE account_id = ? ORDER BY id DESC LIMIT 1").bind(account_id).fetch_one(self.pool).await
+        sqlx::query("INSERT INTO outbox (account_id, raw_mime, envelope_from, envelope_to, bcc, subject, body, status, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, 'draft', ?)")
+            .bind(account_id).bind(raw_mime).bind(envelope_from).bind(&to_json).bind(&bcc_json)
+            .bind(subject).bind(body).bind(created_at)
+            .execute(self.pool).await?;
+        sqlx::query_as::<_, OutboxMessage>(&format!(
+            "SELECT {OUTBOX_COLS} FROM outbox WHERE account_id = ? ORDER BY id DESC LIMIT 1"
+        ))
+        .bind(account_id)
+        .fetch_one(self.pool)
+        .await
+    }
+    pub async fn get_by_id(&self, id: i64) -> Result<OutboxMessage, sqlx::Error> {
+        sqlx::query_as::<_, OutboxMessage>(&format!(
+            "SELECT {OUTBOX_COLS} FROM outbox WHERE id = ?"
+        ))
+        .bind(id)
+        .fetch_one(self.pool)
+        .await
     }
 
-    pub async fn get_by_id(&self, id: i64) -> Result<OutboxMessage, sqlx::Error> {
-        sqlx::query_as::<_, OutboxMessage>("SELECT id, account_id, status, retry_count, last_error, raw_mime, envelope_from, envelope_to, subject, body, created_at, sent_at, scheduled_for FROM outbox WHERE id = ?").bind(id).fetch_one(self.pool).await
+    pub async fn recipient_history(
+        &self,
+        account_id: &str,
+        limit: i64,
+    ) -> Result<Vec<(String, Option<String>)>, sqlx::Error> {
+        sqlx::query_as(
+            "SELECT envelope_to, bcc FROM outbox
+             WHERE account_id = ?
+             ORDER BY created_at DESC, id DESC
+             LIMIT ?",
+        )
+        .bind(account_id)
+        .bind(limit)
+        .fetch_all(self.pool)
+        .await
+    }
+
+    pub async fn list_outbox(&self, account_id: &str) -> Result<Vec<OutboxSummary>, sqlx::Error> {
+        sqlx::query_as::<_, OutboxSummary>(
+            "SELECT id, status, retry_count, last_error, envelope_to, subject,
+                    created_at, scheduled_for, claimed_at
+             FROM outbox
+             WHERE account_id = ?
+             AND status IN ('pending', 'failed', 'sending')
+             ORDER BY created_at DESC, id DESC",
+        )
+        .bind(account_id)
+        .fetch_all(self.pool)
+        .await
+    }
+
+    pub async fn retry_now(&self, id: i64) -> Result<bool, sqlx::Error> {
+        let res = sqlx::query(
+            "UPDATE outbox
+             SET status = 'pending', retry_count = 0, last_error = NULL,
+                 scheduled_for = NULL, claimed_at = NULL
+             WHERE id = ? AND status = 'failed'",
+        )
+        .bind(id)
+        .execute(self.pool)
+        .await?;
+        Ok(res.rows_affected() == 1)
+    }
+
+    pub async fn cancel_outbox(&self, id: i64) -> Result<bool, sqlx::Error> {
+        let res = sqlx::query(
+            "DELETE FROM outbox
+             WHERE id = ? AND status IN ('pending', 'failed')",
+        )
+        .bind(id)
+        .execute(self.pool)
+        .await?;
+        Ok(res.rows_affected() == 1)
     }
 
     pub async fn get_drafts(&self, account_id: &str) -> Result<Vec<OutboxMessage>, sqlx::Error> {
-        sqlx::query_as::<_, OutboxMessage>("SELECT id, account_id, status, retry_count, last_error, raw_mime, envelope_from, envelope_to, subject, body, created_at, sent_at, scheduled_for FROM outbox WHERE account_id = ? AND status = 'draft' ORDER BY created_at DESC").bind(account_id).fetch_all(self.pool).await
+        sqlx::query_as::<_, OutboxMessage>(&format!("SELECT {OUTBOX_COLS} FROM outbox WHERE account_id = ? AND status = 'draft' ORDER BY created_at DESC")).bind(account_id).fetch_all(self.pool).await
     }
 
     pub async fn delete_draft(&self, id: i64) -> Result<(), sqlx::Error> {
@@ -428,39 +568,129 @@ impl<'a> OutboxRepository<'a> {
 
     pub async fn get_pending(&self, limit: i64) -> Result<Vec<OutboxMessage>, sqlx::Error> {
         let now = Utc::now().timestamp();
-        // Fetches messages that are either pending or have failed fewer than 5 times,
-        // and are either unscheduled or scheduled for a time in the past.
-        sqlx::query_as::<_, OutboxMessage>(
-            "SELECT id, account_id, status, retry_count, last_error, raw_mime, envelope_from, envelope_to, subject, body, created_at, sent_at, scheduled_for
-FROM outbox
-WHERE (status = 'pending' OR (status = 'failed' AND retry_count < 5))
-AND (scheduled_for IS NULL OR scheduled_for <= ?)
-ORDER BY created_at ASC LIMIT ?"
+        sqlx::query_as::<_, OutboxMessage>(&format!(
+            "SELECT {OUTBOX_COLS} FROM outbox
+             WHERE (status = 'pending' OR (status = 'failed' AND retry_count < 5))
+             AND (scheduled_for IS NULL OR scheduled_for <= ?)
+             ORDER BY created_at ASC, id ASC LIMIT ?"
+        ))
+        .bind(now)
+        .bind(limit)
+        .fetch_all(self.pool)
+        .await
+    }
+
+    pub async fn claim_due(&self, limit: i64) -> Result<Vec<OutboxMessage>, sqlx::Error> {
+        let now = Utc::now().timestamp();
+        sqlx::query(
+            "UPDATE outbox SET status = 'pending', claimed_at = NULL
+             WHERE status = 'sending' AND (claimed_at IS NULL OR claimed_at <= ?)",
         )
-            .bind(now).bind(limit).fetch_all(self.pool).await
+        .bind(now - 600)
+        .execute(self.pool)
+        .await?;
+        let ids: Vec<i64> = sqlx::query_scalar(
+            "SELECT id FROM outbox
+             WHERE (status = 'pending' OR (status = 'failed' AND retry_count < 5))
+             AND (scheduled_for IS NULL OR scheduled_for <= ?)
+             ORDER BY created_at ASC, id ASC LIMIT ?",
+        )
+        .bind(now)
+        .bind(limit)
+        .fetch_all(self.pool)
+        .await?;
+        let mut claimed = Vec::new();
+        for id in ids {
+            let res = sqlx::query(
+                "UPDATE outbox SET status = 'sending', claimed_at = ?
+                 WHERE id = ?
+                 AND (status = 'pending' OR (status = 'failed' AND retry_count < 5))
+                 AND (scheduled_for IS NULL OR scheduled_for <= ?)",
+            )
+            .bind(now)
+            .bind(id)
+            .bind(now)
+            .execute(self.pool)
+            .await?;
+            if res.rows_affected() == 1 {
+                claimed.push(self.get_by_id(id).await?);
+            }
+        }
+        Ok(claimed)
     }
 
     pub async fn mark_sent(&self, id: i64) -> Result<(), sqlx::Error> {
         let sent_at = Utc::now().timestamp();
-        sqlx::query("UPDATE outbox SET status = 'sent', sent_at = ? WHERE id = ?")
-            .bind(sent_at)
-            .bind(id)
-            .execute(self.pool)
-            .await?;
+        sqlx::query(
+            "UPDATE outbox SET status = 'sent', sent_at = ?, claimed_at = NULL WHERE id = ?",
+        )
+        .bind(sent_at)
+        .bind(id)
+        .execute(self.pool)
+        .await?;
         Ok(())
     }
 
-    pub async fn mark_failed(&self, id: i64, error: &str) -> Result<(), sqlx::Error> {
-        sqlx::query("UPDATE outbox SET status = 'failed', last_error = ?, retry_count = retry_count + 1 WHERE id = ?").bind(error).bind(id).execute(self.pool).await?;
+    pub async fn mark_failed(&self, id: i64, error: &str) -> Result<i32, sqlx::Error> {
+        let current: Option<i32> =
+            sqlx::query_scalar("SELECT retry_count FROM outbox WHERE id = ?")
+                .bind(id)
+                .fetch_optional(self.pool)
+                .await?;
+        let Some(current) = current else { return Ok(0) };
+        let retry_count = current + 1;
+        let scheduled_for = if retry_count >= 5 {
+            None
+        } else {
+            Some(Utc::now().timestamp() + outbox_backoff_secs(retry_count))
+        };
+        sqlx::query(
+            "UPDATE outbox SET status = 'failed', last_error = ?, retry_count = ?,
+             scheduled_for = ?, claimed_at = NULL
+             WHERE id = ? AND status IN ('pending', 'failed', 'sending')",
+        )
+        .bind(error)
+        .bind(retry_count)
+        .bind(scheduled_for)
+        .bind(id)
+        .execute(self.pool)
+        .await?;
+        Ok(retry_count)
+    }
+
+    pub async fn mark_permanent_failed(&self, id: i64, error: &str) -> Result<(), sqlx::Error> {
+        sqlx::query(
+            "UPDATE outbox SET status = 'failed', last_error = ?,
+             retry_count = CASE WHEN retry_count < 5 THEN 5 ELSE retry_count END,
+             scheduled_for = NULL, claimed_at = NULL
+             WHERE id = ? AND status IN ('pending', 'failed', 'sending')",
+        )
+        .bind(error)
+        .bind(id)
+        .execute(self.pool)
+        .await?;
         Ok(())
     }
 
-    pub async fn cancel_scheduled(&self, id: i64) -> Result<(), sqlx::Error> {
-        sqlx::query("DELETE FROM outbox WHERE id = ? AND status = 'pending'")
+    pub async fn retry_failed(&self, id: i64) -> Result<bool, sqlx::Error> {
+        let res = sqlx::query(
+            "UPDATE outbox SET status = 'pending', retry_count = 0, last_error = NULL,
+             scheduled_for = ?, claimed_at = NULL
+             WHERE id = ? AND status = 'failed'",
+        )
+        .bind(Utc::now().timestamp())
+        .bind(id)
+        .execute(self.pool)
+        .await?;
+        Ok(res.rows_affected() == 1)
+    }
+
+    pub async fn cancel_scheduled(&self, id: i64) -> Result<bool, sqlx::Error> {
+        let res = sqlx::query("DELETE FROM outbox WHERE id = ? AND status = 'pending'")
             .bind(id)
             .execute(self.pool)
             .await?;
-        Ok(())
+        Ok(res.rows_affected() == 1)
     }
 }
 
@@ -595,6 +825,27 @@ impl<'a> ContactRepository<'a> {
         sqlx::query_as::<_, ContactRecord>("SELECT id, address_book_id, uid, etag, url, vcard_data, last_modified FROM contacts WHERE address_book_id = ?").bind(address_book_id).fetch_all(self.pool).await
     }
 
+    pub async fn vcard_candidates(
+        &self,
+        account_id: &str,
+        query: &str,
+        limit: i64,
+    ) -> Result<Vec<String>, sqlx::Error> {
+        sqlx::query_scalar(
+            "SELECT c.vcard_data
+             FROM contacts c
+             JOIN address_books ab ON ab.id = c.address_book_id
+             WHERE ab.account_id = ?
+             AND c.vcard_data LIKE ? ESCAPE '\\'
+             LIMIT ?",
+        )
+        .bind(account_id)
+        .bind(like_pattern(query))
+        .bind(limit)
+        .fetch_all(self.pool)
+        .await
+    }
+
     pub async fn search_contacts(
         &self,
         query: &str,
@@ -620,17 +871,78 @@ impl<'a> PendingActionRepository<'a> {
         uid: i32,
         action: &str,
         dest_mailbox: Option<&str>,
-    ) -> Result<(), sqlx::Error> {
+    ) -> Result<bool, sqlx::Error> {
         let created_at = Utc::now().timestamp();
-        sqlx::query("INSERT INTO pending_actions (account_id, mailbox_name, uid, action, dest_mailbox, created_at) VALUES (?, ?, ?, ?, ?, ?)").bind(account_id).bind(mailbox_name).bind(uid).bind(action).bind(dest_mailbox).bind(created_at).execute(self.pool).await?;
-        Ok(())
+        let res = sqlx::query(
+            "INSERT OR IGNORE INTO pending_actions
+             (account_id, mailbox_name, uid, action, dest_mailbox, created_at)
+             VALUES (?, ?, ?, ?, ?, ?)",
+        )
+        .bind(account_id)
+        .bind(mailbox_name)
+        .bind(uid)
+        .bind(action)
+        .bind(dest_mailbox)
+        .bind(created_at)
+        .execute(self.pool)
+        .await?;
+        Ok(res.rows_affected() == 1)
     }
 
     pub async fn get_pending_actions(
         &self,
         account_id: &str,
     ) -> Result<Vec<PendingAction>, sqlx::Error> {
-        sqlx::query_as::<_, PendingAction>("SELECT id, account_id, mailbox_name, uid, action, dest_mailbox, created_at FROM pending_actions WHERE account_id = ? ORDER BY created_at ASC").bind(account_id).fetch_all(self.pool).await
+        let now = Utc::now().timestamp();
+        sqlx::query_as::<_, PendingAction>(
+            "SELECT id, account_id, mailbox_name, uid, action, dest_mailbox, created_at,
+                    retry_count, last_error, next_attempt_at
+             FROM pending_actions
+             WHERE account_id = ? AND retry_count < 10
+             AND (next_attempt_at IS NULL OR next_attempt_at <= ?)
+             ORDER BY created_at ASC, id ASC",
+        )
+        .bind(account_id)
+        .bind(now)
+        .fetch_all(self.pool)
+        .await
+    }
+
+    pub async fn mark_action_failed(&self, id: i64, error: &str) -> Result<i32, sqlx::Error> {
+        let current: Option<i32> =
+            sqlx::query_scalar("SELECT retry_count FROM pending_actions WHERE id = ?")
+                .bind(id)
+                .fetch_optional(self.pool)
+                .await?;
+        let Some(current) = current else { return Ok(0) };
+        let retry_count = current + 1;
+        if retry_count >= 10 {
+            self.delete_action(id).await?;
+            return Ok(retry_count);
+        }
+        let next_attempt_at = Utc::now().timestamp() + action_backoff_secs(retry_count);
+        sqlx::query(
+            "UPDATE pending_actions SET retry_count = ?, last_error = ?, next_attempt_at = ?
+             WHERE id = ?",
+        )
+        .bind(retry_count)
+        .bind(error)
+        .bind(next_attempt_at)
+        .bind(id)
+        .execute(self.pool)
+        .await?;
+        Ok(retry_count)
+    }
+
+    pub async fn due_actions(&self, account_id: &str) -> Result<Vec<PendingAction>, sqlx::Error> {
+        let now = Utc::now().timestamp();
+        sqlx::query_as::<_, PendingAction>(
+            "SELECT id, account_id, mailbox_name, uid, action, dest_mailbox, created_at, retry_count, last_error, next_attempt_at FROM pending_actions WHERE account_id = ? AND (next_attempt_at IS NULL OR next_attempt_at <= ?) ORDER BY created_at ASC, id ASC",
+        )
+        .bind(account_id)
+        .bind(now)
+        .fetch_all(self.pool)
+        .await
     }
 
     pub async fn delete_action(&self, id: i64) -> Result<(), sqlx::Error> {

@@ -94,6 +94,21 @@ pub struct OutboxMessage {
     pub created_at: i64,
     pub sent_at: Option<i64>,
     pub scheduled_for: Option<i64>,
+    pub bcc: Option<String>,
+    pub claimed_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, sqlx::FromRow, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OutboxSummary {
+    pub id: i64,
+    pub status: String,
+    pub retry_count: i32,
+    pub last_error: Option<String>,
+    pub envelope_to: String,
+    pub subject: Option<String>,
+    pub created_at: i64,
+    pub scheduled_for: Option<i64>,
+    pub claimed_at: Option<i64>,
 }
 
 #[derive(Debug, Clone, sqlx::FromRow, PartialEq, Eq, Serialize, Deserialize)]
@@ -147,6 +162,9 @@ pub struct PendingAction {
     pub action: String,
     pub dest_mailbox: Option<String>,
     pub created_at: i64,
+    pub retry_count: i32,
+    pub last_error: Option<String>,
+    pub next_attempt_at: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

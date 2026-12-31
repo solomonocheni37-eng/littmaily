@@ -102,7 +102,11 @@ pub struct Migration {
 
 pub fn get_migrations() -> Vec<Migration> {
     vec![
-        Migration { version: 2, description: "Baseline versioning", sql: "" },
+        Migration {
+            version: 2,
+            description: "Baseline versioning",
+            sql: "",
+        },
         Migration {
             version: 3,
             description: "FTS & Attachment Names",
@@ -125,7 +129,11 @@ ALTER TABLE accounts ADD COLUMN oauth_client_secret TEXT;
 ALTER TABLE accounts ADD COLUMN oauth_token_url TEXT;
 "#,
         },
-        Migration { version: 5, description: "Outbox Body Column", sql: "ALTER TABLE outbox ADD COLUMN body TEXT;" },
+        Migration {
+            version: 5,
+            description: "Outbox Body Column",
+            sql: "ALTER TABLE outbox ADD COLUMN body TEXT;",
+        },
         Migration {
             version: 6,
             description: "Pending Actions Queue",
@@ -139,7 +147,11 @@ ALTER TABLE accounts ADD COLUMN sync_window TEXT NOT NULL DEFAULT 'LAST_30_DAYS'
 ALTER TABLE messages ADD COLUMN date_timestamp INTEGER;
 "#,
         },
-        Migration { version: 8, description: "v8 Placeholder", sql: "" },
+        Migration {
+            version: 8,
+            description: "v8 Placeholder",
+            sql: "",
+        },
         Migration {
             version: 9,
             description: "Threading Fields",
@@ -151,8 +163,84 @@ ALTER TABLE messages ADD COLUMN thread_id TEXT;
 ALTER TABLE messages ADD COLUMN thread_subject TEXT;
 "#,
         },
-        Migration { version: 10, description: "Scheduled Sending", sql: "ALTER TABLE outbox ADD COLUMN scheduled_for INTEGER;" },
+        Migration {
+            version: 10,
+            description: "Scheduled Sending",
+            sql: "ALTER TABLE outbox ADD COLUMN scheduled_for INTEGER;",
+        },
+        Migration {
+            version: 11,
+            description: "Delivery Hardening",
+            sql: r#"
+ALTER TABLE outbox ADD COLUMN bcc TEXT;
+ALTER TABLE outbox ADD COLUMN claimed_at INTEGER;
+ALTER TABLE pending_actions ADD COLUMN retry_count INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE pending_actions ADD COLUMN last_error TEXT;
+ALTER TABLE pending_actions ADD COLUMN next_attempt_at INTEGER;
+DELETE FROM pending_actions WHERE id NOT IN (
+    SELECT MIN(id) FROM pending_actions
+    GROUP BY account_id, mailbox_name, uid, action, IFNULL(dest_mailbox, '')
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_pending_actions_dedupe
+    ON pending_actions(account_id, mailbox_name, uid, action, IFNULL(dest_mailbox, ''));
+"#,
+        },
     ]
+}
+
+async fn table_columns(pool: &SqlitePool, table: &str) -> Result<Vec<String>, sqlx::Error> {
+    let rows: Vec<(i64, String, String, i64, Option<String>, i64)> =
+        sqlx::query_as(&format!("PRAGMA table_info({table})"))
+            .fetch_all(pool)
+            .await?;
+    Ok(rows.into_iter().map(|r| r.1).collect())
+}
+
+async fn ensure_delivery_hardening_schema(pool: &SqlitePool) -> Result<(), sqlx::Error> {
+    let wanted = [
+        ("outbox", "bcc", "ALTER TABLE outbox ADD COLUMN bcc TEXT"),
+        (
+            "outbox",
+            "claimed_at",
+            "ALTER TABLE outbox ADD COLUMN claimed_at INTEGER",
+        ),
+        (
+            "pending_actions",
+            "retry_count",
+            "ALTER TABLE pending_actions ADD COLUMN retry_count INTEGER NOT NULL DEFAULT 0",
+        ),
+        (
+            "pending_actions",
+            "last_error",
+            "ALTER TABLE pending_actions ADD COLUMN last_error TEXT",
+        ),
+        (
+            "pending_actions",
+            "next_attempt_at",
+            "ALTER TABLE pending_actions ADD COLUMN next_attempt_at INTEGER",
+        ),
+    ];
+    for (table, column, ddl) in wanted {
+        let cols = table_columns(pool, table).await?;
+        if !cols.iter().any(|c| c == column) {
+            sqlx::query(ddl).execute(pool).await?;
+        }
+    }
+    sqlx::query(
+        "DELETE FROM pending_actions WHERE id NOT IN (
+            SELECT MIN(id) FROM pending_actions
+            GROUP BY account_id, mailbox_name, uid, action, IFNULL(dest_mailbox, '')
+        )",
+    )
+    .execute(pool)
+    .await?;
+    sqlx::query(
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_pending_actions_dedupe
+         ON pending_actions(account_id, mailbox_name, uid, action, IFNULL(dest_mailbox, ''))",
+    )
+    .execute(pool)
+    .await?;
+    Ok(())
 }
 
 /// Initializes an in-memory or temporary file-backed SQLCipher pool for testing.
@@ -191,6 +279,7 @@ pub async fn init_test_pool() -> Result<(SqlitePool, tempfile::TempDir), sqlx::E
             .execute(&pool)
             .await?;
     }
+    ensure_delivery_hardening_schema(&pool).await?;
 
     Ok((pool, temp_dir))
 }
@@ -241,7 +330,11 @@ pub async fn init_file_pool(path: &Path, db_key_hex: &str) -> Result<SqlitePool,
 
     for migration in get_migrations() {
         if current_version < migration.version {
-            tracing::info!("[DB INIT] Migrating to v{} ({})...", migration.version, migration.description);
+            tracing::info!(
+                "[DB INIT] Migrating to v{} ({})...",
+                migration.version,
+                migration.description
+            );
             if !migration.sql.trim().is_empty() {
                 // Use raw_sql to execute multiple statements safely.
                 // Ignore errors to mimic legacy `let _ = ` resilience for partial states.
@@ -254,6 +347,7 @@ pub async fn init_file_pool(path: &Path, db_key_hex: &str) -> Result<SqlitePool,
         }
     }
 
+    ensure_delivery_hardening_schema(&pool).await?;
     tracing::info!("[DB INIT] 7. ALL MIGRATIONS COMPLETE. Pool is ready.");
     Ok(pool)
 }
@@ -310,12 +404,15 @@ pub async fn run_background_migrations(pool: &SqlitePool) -> Result<(), sqlx::Er
     }
 
     // Ensure performance indexes exist in the background so they don't block startup
-    let _ = sqlx::query("CREATE INDEX IF NOT EXISTS idx_outbox_status_created ON outbox(status, created_at);")
-        .execute(pool)
-        .await;
-    let _ = sqlx::query("CREATE INDEX IF NOT EXISTS idx_messages_thread_id ON messages(thread_id);")
-        .execute(pool)
-        .await;
+    let _ = sqlx::query(
+        "CREATE INDEX IF NOT EXISTS idx_outbox_status_created ON outbox(status, created_at);",
+    )
+    .execute(pool)
+    .await;
+    let _ =
+        sqlx::query("CREATE INDEX IF NOT EXISTS idx_messages_thread_id ON messages(thread_id);")
+            .execute(pool)
+            .await;
     let _ = sqlx::query("CREATE INDEX IF NOT EXISTS idx_messages_timestamp ON messages(account_id, mailbox_name, date_timestamp DESC);")
         .execute(pool)
         .await;

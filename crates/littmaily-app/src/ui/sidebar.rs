@@ -387,7 +387,8 @@ impl App {
                                 })
                         });
                         for mb in boxes {
-                            let sel = !self.drafts_mode && self.mailbox == mb.name;
+                            let sel =
+                                !self.drafts_mode && !self.outbox_mode && self.mailbox == mb.name;
                             let display = theme::mailbox_display(&mb.name);
                             if mailbox_slot(
                                 ui,
@@ -412,6 +413,17 @@ impl App {
                         ) {
                             self.open_drafts();
                         }
+                        if mailbox_slot(
+                            ui,
+                            ui.id().with("local-outbox"),
+                            "Outbox",
+                            "Queued and failed sends",
+                            self.outbox_mode,
+                            SlotMarker::Sent,
+                            self.outbox.len() as i64,
+                        ) {
+                            self.open_outbox();
+                        }
                         ui.add_space(10.0);
                         theme::section_label(ui, "SMART VIEWS");
                         for (id, label) in [
@@ -419,7 +431,7 @@ impl App {
                             ("__ARCHIVE__", "Archive"),
                             ("__SPAM__", "Spam"),
                         ] {
-                            let sel = !self.drafts_mode && self.mailbox == id;
+                            let sel = !self.drafts_mode && !self.outbox_mode && self.mailbox == id;
                             let tooltip = format!("Smart view · {id}");
                             if mailbox_slot(
                                 ui,

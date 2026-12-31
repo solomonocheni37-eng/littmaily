@@ -279,41 +279,162 @@ async fn sync_manager(
     }
 }
 
+fn pick_mailbox(boxes: &[(String, String)], attr: &str, leaves: &[&str]) -> Option<String> {
+    let usable: Vec<&(String, String)> = boxes
+        .iter()
+        .filter(|(_, attrs)| !attrs.to_lowercase().contains("noselect"))
+        .collect();
+    if let Some((name, _)) = usable
+        .iter()
+        .find(|(_, attrs)| attrs.to_lowercase().contains(attr))
+    {
+        return Some(name.clone());
+    }
+    if let Some((name, _)) = usable
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case(leaves[0]))
+    {
+        return Some(name.clone());
+    }
+    usable
+        .iter()
+        .find(|(name, _)| {
+            let leaf = name
+                .rsplit(|c| c == '/' || c == '.')
+                .next()
+                .unwrap_or(name)
+                .trim()
+                .to_lowercase();
+            leaves.contains(&leaf.as_str())
+        })
+        .map(|(name, _)| name.clone())
+}
+
+fn pick_sent(boxes: &[(String, String)]) -> Option<String> {
+    pick_mailbox(
+        boxes,
+        "sent",
+        &["sent", "sent mail", "sent items", "sent messages"],
+    )
+}
+
+pub(crate) fn pick_archive(boxes: &[(String, String)]) -> Option<String> {
+    pick_mailbox(boxes, "archive", &["archive", "all mail"])
+}
+
+async fn archive_mailbox(pool: &SqlitePool, account_id: &str) -> Option<String> {
+    let boxes: Vec<(String, String)> = MailboxRepository::new(pool)
+        .list_for_account(account_id)
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .map(|m| (m.name, m.attributes))
+        .collect();
+    if boxes.is_empty() {
+        return Some("Archive".to_string());
+    }
+    pick_archive(&boxes)
+}
+
+async fn sent_mailbox(pool: &SqlitePool, account_id: &str) -> Option<String> {
+    let boxes: Vec<(String, String)> = MailboxRepository::new(pool)
+        .list_for_account(account_id)
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .map(|m| (m.name, m.attributes))
+        .collect();
+    if boxes.is_empty() {
+        return Some("Sent".to_string());
+    }
+    pick_sent(&boxes)
+}
+
+fn send_permanent(err: &str) -> bool {
+    let e = err.to_lowercase();
+    e.contains("invalid to address")
+        || e.contains("invalid from address")
+        || e.contains("invalid envelope")
+        || e.contains("no recipients")
+        || e.contains("account not found")
+}
+
 async fn outbox_loop(pool: SqlitePool, ui: std::sync::mpsc::Sender<Ev>, ctx: egui::Context) {
     loop {
         let repo = OutboxRepository::new(&pool);
-        for msg in repo.get_pending(10).await.unwrap_or_default() {
+        for msg in repo.claim_due(10).await.unwrap_or_default() {
+            emit(&ui, &ctx, Ev::SendStarted(msg.id));
             let acc = match AccountRepository::new(&pool)
                 .get_by_id(&msg.account_id)
                 .await
             {
                 Ok(Some(a)) => a,
                 _ => {
-                    let _ = repo.mark_failed(msg.id, "Account not found").await;
-                    continue;
-                }
-            };
-            let to: Vec<String> = serde_json::from_str(&msg.envelope_to).unwrap_or_default();
-            match session::smtp_send(&acc, &msg.envelope_from, &to, &msg.raw_mime).await {
-                Ok(_) => {
-                    if let Ok(mut s) = session::imap_session(&acc).await {
-                        let _ =
-                            email_core::append_message(&mut s, "Sent", &msg.raw_mime, &["\\Seen"])
-                                .await;
-                    }
-                    let _ = repo.mark_sent(msg.id).await;
-                    emit(&ui, &ctx, Ev::Sent(msg.id));
-                }
-                Err(e) => {
-                    let _ = repo.mark_failed(msg.id, &e).await;
+                    let err = "Account not found".to_string();
+                    let _ = repo.mark_permanent_failed(msg.id, &err).await;
                     emit(
                         &ui,
                         &ctx,
                         Ev::SendFailed {
-                            err: e,
-                            final_fail: msg.retry_count + 1 >= 5,
+                            err,
+                            final_fail: true,
                         },
                     );
+                    continue;
+                }
+            };
+            let to: Vec<String> = serde_json::from_str(&msg.envelope_to).unwrap_or_default();
+            if to.is_empty() {
+                let err = "No recipients".to_string();
+                let _ = repo.mark_permanent_failed(msg.id, &err).await;
+                emit(
+                    &ui,
+                    &ctx,
+                    Ev::SendFailed {
+                        err,
+                        final_fail: true,
+                    },
+                );
+                continue;
+            }
+            match session::smtp_send(&acc, &msg.envelope_from, &to, &msg.raw_mime).await {
+                Ok(_) => {
+                    let _ = repo.mark_sent(msg.id).await;
+                    let saved = match sent_mailbox(&pool, &acc.id).await {
+                        Some(mailbox) => match session::imap_session(&acc).await {
+                            Ok(mut sess) => email_core::append_message(
+                                &mut sess,
+                                &mailbox,
+                                &msg.raw_mime,
+                                &["\\Seen"],
+                            )
+                            .await
+                            .is_ok(),
+                            Err(_) => false,
+                        },
+                        None => false,
+                    };
+                    if !saved {
+                        emit(
+                            &ui,
+                            &ctx,
+                            Ev::Info("Sent, but saving to Sent failed".into()),
+                        );
+                    }
+                    emit(&ui, &ctx, Ev::Sent(msg.id));
+                }
+                Err(e) => {
+                    let final_fail = if send_permanent(&e) {
+                        let _ = repo.mark_permanent_failed(msg.id, &e).await;
+                        true
+                    } else {
+                        let retry = repo
+                            .mark_failed(msg.id, &e)
+                            .await
+                            .unwrap_or(msg.retry_count + 1);
+                        retry >= 5
+                    };
+                    emit(&ui, &ctx, Ev::SendFailed { err: e, final_fail });
                 }
             }
         }
@@ -324,12 +445,13 @@ async fn outbox_loop(pool: SqlitePool, ui: std::sync::mpsc::Sender<Ev>, ctx: egu
 async fn action_loop(pool: SqlitePool, ui: std::sync::mpsc::Sender<Ev>, ctx: egui::Context) {
     loop {
         let pr = PendingActionRepository::new(&pool);
+        let mut attempted = false;
         for acc in AccountRepository::new(&pool)
             .list_all()
             .await
             .unwrap_or_default()
         {
-            let actions = pr.get_pending_actions(&acc.id).await.unwrap_or_default();
+            let actions = pr.due_actions(&acc.id).await.unwrap_or_default();
             if actions.is_empty() {
                 continue;
             }
@@ -337,58 +459,80 @@ async fn action_loop(pool: SqlitePool, ui: std::sync::mpsc::Sender<Ev>, ctx: egu
                 continue;
             };
             for a in actions {
-                let r = match a.action.as_str() {
-                    "read" | "unread" => {
-                        email_core::set_message_flag(
-                            &mut sess,
-                            &a.mailbox_name,
-                            a.uid as u32,
-                            "\\Seen",
-                            a.action == "read",
-                        )
-                        .await
-                    }
-                    "star" | "unstar" => {
-                        email_core::set_message_flag(
-                            &mut sess,
-                            &a.mailbox_name,
-                            a.uid as u32,
-                            "\\Flagged",
-                            a.action == "star",
-                        )
-                        .await
-                    }
+                attempted = true;
+                let r: Result<(), String> = match a.action.as_str() {
+                    "read" | "unread" => email_core::set_message_flag(
+                        &mut sess,
+                        &a.mailbox_name,
+                        a.uid as u32,
+                        "\\Seen",
+                        a.action == "read",
+                    )
+                    .await
+                    .map_err(|e| e.to_string()),
+                    "star" | "unstar" => email_core::set_message_flag(
+                        &mut sess,
+                        &a.mailbox_name,
+                        a.uid as u32,
+                        "\\Flagged",
+                        a.action == "star",
+                    )
+                    .await
+                    .map_err(|e| e.to_string()),
                     "delete" => {
-                        email_core::delete_message(&mut sess, &a.mailbox_name, a.uid as u32).await
+                        email_core::delete_message(&mut sess, &a.mailbox_name, a.uid as u32)
+                            .await
+                            .map_err(|e| e.to_string())
                     }
                     "archive" => {
-                        email_core::move_message(
-                            &mut sess,
-                            &a.mailbox_name,
-                            a.dest_mailbox.as_deref().unwrap_or("Archive"),
-                            a.uid as u32,
-                        )
-                        .await
+                        let dest = match &a.dest_mailbox {
+                            Some(d) if d != "Archive" => Some(d.clone()),
+                            _ => archive_mailbox(&pool, &acc.id).await,
+                        };
+                        match dest {
+                            Some(d) => email_core::move_message(
+                                &mut sess,
+                                &a.mailbox_name,
+                                &d,
+                                a.uid as u32,
+                            )
+                            .await
+                            .map_err(|e| e.to_string()),
+                            None => Err("No Archive folder found".to_string()),
+                        }
                     }
                     "move" => match &a.dest_mailbox {
                         Some(d) => {
                             email_core::move_message(&mut sess, &a.mailbox_name, d, a.uid as u32)
                                 .await
+                                .map_err(|e| e.to_string())
                         }
-                        None => Ok(()),
+                        None => Err("Move action has no destination".to_string()),
                     },
-                    _ => Ok(()),
+                    other => Err(format!("Unknown action {other}")),
                 };
-                if r.is_ok() {
-                    let _ = pr.delete_action(a.id).await;
-                } else {
-                    break;
+                match r {
+                    Ok(()) => {
+                        let _ = pr.delete_action(a.id).await;
+                    }
+                    Err(e) => {
+                        let retry = pr
+                            .mark_action_failed(a.id, &e)
+                            .await
+                            .unwrap_or(a.retry_count + 1);
+                        if retry >= 10 {
+                            emit(
+                                &ui,
+                                &ctx,
+                                Ev::Error(format!("{} failed permanently: {e}", a.action)),
+                            );
+                        }
+                        break;
+                    }
                 }
             }
         }
-        let _ = &ui;
-        let _ = &ctx;
-        sleep(Duration::from_secs(30)).await;
+        sleep(Duration::from_secs(if attempted { 5 } else { 30 })).await;
     }
 }
 
@@ -558,5 +702,41 @@ async fn maintenance(pool: SqlitePool, blobs: BlobStore) {
             let _ = blobs.garbage_collect(&hashes).await;
         }
         sleep(Duration::from_secs(24 * 3600)).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{pick_archive, pick_sent, send_permanent};
+
+    #[test]
+    fn sent_pick() {
+        let gmail = vec![
+            ("[Gmail]/All Mail".to_string(), "[]".to_string()),
+            ("[Gmail]/Sent Mail".to_string(), "[\"\\Sent\"]".to_string()),
+        ];
+        assert_eq!(pick_sent(&gmail).as_deref(), Some("[Gmail]/Sent Mail"));
+
+        let dovecot = vec![("INBOX.Sent Items".to_string(), "[]".to_string())];
+        assert_eq!(pick_sent(&dovecot).as_deref(), Some("INBOX.Sent Items"));
+
+        let noselect = vec![("Sent".to_string(), "[\"NoSelect\"]".to_string())];
+        assert_eq!(pick_sent(&noselect), None);
+        assert!(send_permanent("Invalid to address: bad"));
+        assert!(!send_permanent("SMTP send failed: connection reset"));
+
+        #[test]
+        fn archive_pick() {
+            let gmail = vec![
+                ("INBOX".to_string(), "[]".to_string()),
+                ("[Gmail]/All Mail".to_string(), "[]".to_string()),
+            ];
+            assert_eq!(pick_archive(&gmail).as_deref(), Some("[Gmail]/All Mail"));
+            let plain = vec![
+                ("All Mail".to_string(), "[]".to_string()),
+                ("Archive".to_string(), "[]".to_string()),
+            ];
+            assert_eq!(pick_archive(&plain).as_deref(), Some("Archive"));
+        }
     }
 }

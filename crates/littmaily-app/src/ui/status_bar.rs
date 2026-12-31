@@ -155,7 +155,7 @@ impl App {
                                 }
                             }
                             if !self.search.trim().is_empty() {
-                                if !self.drafts_mode {
+                                if !self.drafts_mode && !self.outbox_mode {
                                     ui.label(
                                         egui::RichText::new(if self.searching { "...".to_string() } else { format!("{}", self.rows().len()) })
                                             .size(11.0)

@@ -2,7 +2,7 @@
 use crate::config::{self, Config};
 use crate::core::{
     self, Core,
-    events::{BodyView, Cmd, DraftView, Ev, MailAction},
+    events::{BodyView, Cmd, DraftView, Ev, MailAction, OutboxView},
 };
 use crate::motion::fx::Fx;
 use crate::motion::governor::RepaintGovernor;
@@ -109,6 +109,8 @@ pub struct App {
     pub(crate) pending: Vec<Pending>,
     pub(crate) drafts: Vec<DraftView>,
     pub(crate) drafts_mode: bool,
+    pub(crate) outbox: Vec<OutboxView>,
+    pub(crate) outbox_mode: bool,
     pub(crate) compose: Option<Compose>,
     pub(crate) textures: HashMap<String, egui::TextureHandle>,
     pub(crate) images: HashMap<String, egui::TextureHandle>,
@@ -216,6 +218,8 @@ impl App {
             pending: vec![],
             drafts: vec![],
             drafts_mode: false,
+            outbox: vec![],
+            outbox_mode: false,
             compose: None,
             textures: HashMap::new(),
             images: HashMap::new(),
@@ -314,20 +318,25 @@ impl App {
         self.selected = Some(id.clone());
         self.mailbox = "INBOX".into();
         self.drafts_mode = false;
+        self.outbox_mode = false;
+        self.outbox.clear();
         self.reset_list();
         self.core.send(Cmd::Mailboxes(id.clone()));
+        self.core.send(Cmd::Outbox(id.clone()));
         self.load_page(true);
     }
 
     pub(crate) fn select_mailbox(&mut self, name: String) {
         self.mailbox = name;
         self.drafts_mode = false;
+        self.outbox_mode = false;
         self.reset_list();
         self.load_page(true);
     }
 
     pub(crate) fn open_drafts(&mut self) {
         self.drafts_mode = true;
+        self.outbox_mode = false;
         self.searching = false;
         self.search_pending = None;
         self.server_query = None;
@@ -336,6 +345,20 @@ impl App {
         self.picked.clear();
         if let Some(a) = self.selected.clone() {
             self.core.send(Cmd::Drafts(a));
+        }
+    }
+
+    pub(crate) fn open_outbox(&mut self) {
+        self.outbox_mode = true;
+        self.drafts_mode = false;
+        self.searching = false;
+        self.search_pending = None;
+        self.server_query = None;
+        self.server_total = 0;
+        self.open_key = None;
+        self.picked.clear();
+        if let Some(a) = self.selected.clone() {
+            self.core.send(Cmd::Outbox(a));
         }
     }
 
@@ -384,7 +407,7 @@ impl App {
 
     pub(crate) fn search_server(&mut self) {
         let q = self.search.trim().to_string();
-        if q.is_empty() || self.searching || self.drafts_mode {
+        if q.is_empty() || self.searching || self.drafts_mode || self.outbox_mode {
             return;
         }
         if self.mailbox.starts_with("__") {
@@ -814,6 +837,11 @@ impl App {
                     }
                     self.load_page(true);
                 }
+                Ev::SendStarted(_) => {
+                    if let Some(a) = self.selected.clone() {
+                        self.core.send(Cmd::Outbox(a));
+                    }
+                }
                 Ev::SendQueued(id) => {
                     let tok = self.token();
                     self.toasts.push(
@@ -822,13 +850,17 @@ impl App {
                         Some(("Undo".into(), tok)),
                     );
                     self.send_tokens.insert(tok, id);
+                    if let Some(a) = self.selected.clone() {
+                        self.core.send(Cmd::Outbox(a));
+                    }
                 }
                 Ev::Sent(_) => {
                     self.toasts.push("Sent", timing::LIVELY_SPRING * 6, None);
                     let p = self.policy();
                     self.fx.puff(egui::pos2(600.0, 300.0), theme::MINT, &p, now);
                     if let Some(a) = self.selected.clone() {
-                        self.core.send(Cmd::Mailboxes(a));
+                        self.core.send(Cmd::Mailboxes(a.clone()));
+                        self.core.send(Cmd::Outbox(a));
                     }
                 }
                 Ev::SendFailed { err, final_fail } => {
@@ -836,14 +868,33 @@ impl App {
                         self.toasts
                             .push(format!("Send failed: {err}"), timing::UNDO_WINDOW, None);
                     }
+                if let Some(a) = self.selected.clone() {
+                        self.core.send(Cmd::Outbox(a));
+                    }
                 }
+                Ev::Outbox(items) => self.outbox = items,
                 Ev::Drafts(d) => self.drafts = d,
                 Ev::DraftSaved(id) => {
                     if let Some(c) = &mut self.compose {
                         c.draft_id = Some(id);
+                        c.saved_snapshot = c
+                            .pending_save_snapshot
+                            .take()
+                            .or_else(|| Some(c.snapshot()));
+                        c.confirm_discard = false;
+                    }
+                    if self.drafts_mode {
+                        if let Some(a) = self.selected.clone() {
+                            self.core.send(Cmd::Drafts(a));
+                        }
                     }
                     self.toasts
                         .push("Draft saved", timing::LIVELY_SPRING * 5, None);
+                }
+                Ev::RecipientSuggestions { query, items } => {
+                    if let Some(c) = &mut self.compose {
+                        c.accept_suggestions(query, items);
+                    }
                 }
                 Ev::Picked(a) => {
                     if let Some(c) = &mut self.compose {

@@ -1,54 +1,52 @@
+<div align="center">
+
 # Littmaily 📬
 
+### A cozy post-office email client for the desktop
+
+Paper, stamps, pigeonholes, and a desk lamp, over a fast,
+keyboard-first mail workflow. Written in **Rust** with **egui/wgpu**.
+No webview, no Electron, no Node.
+
 [![CI](https://github.com/solomonocheni37-eng/littmaily/actions/workflows/ci.yml/badge.svg)](https://github.com/solomonocheni37-eng/littmaily/actions/workflows/ci.yml)
+![Rust edition 2024](https://img.shields.io/badge/Rust-edition%202024-orange)
+![Native egui/wgpu](https://img.shields.io/badge/UI-egui%20%2F%20wgpu-blue)
 
-**Littmaily** is a cozy post-office email client for the desktop, written in
-**Rust** with **egui/wgpu**. Paper, stamps, desk lamps: a novel postal look
-over a fast, keyboard-first mail workflow.
+**Juice the workflow, don't replace it.** Every effect must make an
+action satisfying, give ambient pleasure while idle, or celebrate a
+real accomplishment. Never make the user move a camera to read mail.
 
-North star: **juice the workflow, don't replace it.** Every effect must make
-an action satisfying, give ambient pleasure while idle, or celebrate a real
-accomplishment. Never make the user move a camera to read mail.
+</div>
 
-> Status: active development. The mail UI is being built in slices; expect
-> rough edges and missing pieces (see Roadmap).
+> **Status:** active development, built in tested slices. The full mail
+> loop works end to end: setup, sync, search, read, compose, draft,
+> send, archive. Calendar and contacts engines exist; their UI is next.
 
-## Features
+## Highlights
 
-### Mail list
-- Postal inbox: stamp/airmail rows, pigeonhole mailbox sidebar, one-glance
-  unread and sync state in the status bar.
-- Dense virtualized list with keyboard navigation; unread-only toggle and
-  newest/oldest sort.
-- Instant local filter (Ctrl+K) over loaded mail, with match count and
-  clear. Enter runs server-side TEXT search in the current mailbox.
-- Select-visible plus bulk Archive / Delete / Mark unread, with undo toasts.
-- Fetch-older paging from the server; drafts mailbox.
+|  |  |
+|---|---|
+| 📥 **Postal inbox** | Stamp-and-airmail rows, pigeonhole sidebar, dense virtualized list, keyboard navigation, unread-only toggle, newest/oldest sort |
+| 🔎 **Two-speed search** | Instant local filter with `Ctrl+K`; press `Enter` to search the server in the current mailbox |
+| ✉️ **Letter reader** | Letter-on-desk reading pane, focus mode, attachment parcel strip |
+| 🛡️ **Private by default** | Remote images blocked behind an opt-in banner; external links confirm with the domain shown first |
+| 📝 **Postcard compose** | To/Cc/Bcc, recipient autocomplete from your history and contacts, reply and forward visually distinct |
+| 💾 **Drafts that remember** | Cc, Bcc, and attachments persist; reopening a draft restores all three |
+| 📮 **A real Outbox** | 10-second undo window, queued/sending/failed states, retry and cancel, backoff, Sent copy filed in the provider's real Sent folder |
+| 🌧️ **Offline actions** | Archive, delete, star, and read queue locally, retry with backoff, and archive resolves the provider's real archive folder |
+| 🔑 **Proper setup** | Provider discovery, IMAP login test before saving, passwords in the OS keyring |
+| ⚙️ **Settings** | Motion plan, reduced motion, perf overlay, sender icons, avatar services, sync window, account removal |
 
-### Reader
-- Letter-on-desk reading pane with focus mode, action bar, and More menu.
-- Attachment parcel strip; remote images stay blocked behind an opt-in
-  banner until you ask for them.
-- External links require confirmation, domain shown first.
+## The power model
 
-### Compose
-- Postcard compose window; reply and forward are visually distinct.
-- Validation, discard confirmation, autofocus, Ctrl+Enter to send.
+| Mode | Behaviour |
+|---|---|
+| **Calm** | **Idles at zero frames.** No ambient loop; event-triggered fades only |
+| **Lively** | Ambient motion that pauses on focus loss and never fights typing or dragging |
+| **Auto** | AC power is Lively, battery is Calm (default) |
 
-### Accounts and settings
-- Add-account setup with provider discovery, IMAP login test, and keyring
-  password storage.
-- Settings (Ctrl+,) for motion plan, reduced motion, perf overlay, sender
-  icons, avatar services, per-account sync window, and account removal.
-
-### Power model
-- `PowerPlan { Calm, Lively, Auto }`, default Auto: AC power is Lively,
-  battery is Calm. Cycle with Ctrl+J.
-- **Calm idles at zero frames.** No ambient loop; event-triggered fades only.
-- Lively is polite: ambient motion pauses on focus loss and never fights
-  typing or dragging.
-- Both modes: identical features, shortcuts, layout, and colors. Only
-  motion differs.
+Cycle with `Ctrl+J`. Calm and Lively have **identical features,
+shortcuts, layout, and colors**. Only motion differs.
 
 ## Architecture
 
@@ -60,81 +58,73 @@ Cargo workspace, Rust edition 2024:
 | `crates/email-core` | IMAP, SMTP, OAuth2, MIME parsing, auto-discovery, threading | MIT |
 | `crates/caldav` | CalDAV client, RFC 6578 sync-collection, RFC 6764 discovery, iCalendar parsing | MIT |
 | `crates/carddav` | CardDAV client, RFC 6578 sync-collection, RFC 6764 discovery, vCard parsing | MIT |
-| `crates/storage` | Local storage layer | BSL 1.1 |
+| `crates/storage` | SQLCipher storage, FTS5 search, outbox, pending actions | BSL 1.1 |
 | `crates/crypto` | Cryptography and key handling | BSL 1.1 |
 
-The app UI is split by surface under `crates/littmaily-app/src/ui/`
-(inbox, reader, compose, sidebar, setup, settings, overlays, status bar,
-toasts), with the
-postal theme in `theme.rs`. Design invariants and the locked power model
-live in [`crates/littmaily-app/README.md`](crates/littmaily-app/README.md).
-
-Calendar and contacts engines (`caldav`, `carddav`) are in the workspace;
-their UI is not wired into the app yet.
+The UI is split by surface under `crates/littmaily-app/src/ui/`
+(inbox, reader, compose, sidebar, setup, settings, overlays, status
+bar, toasts), with the postal theme in `theme.rs`. The core owns the
+tokio runtime and talks to the UI thread over channels only; it never
+blocks input. Design invariants and the locked power model live in
+[`crates/littmaily-app/README.md`](crates/littmaily-app/README.md).
 
 ## Build and run
 
-Prerequisite: a current stable [Rust](https://www.rust-lang.org/tools/install)
-toolchain (edition 2024).
+Prerequisite: a current stable
+[Rust](https://www.rust-lang.org/tools/install) toolchain (edition 2024),
+plus a Secret Service provider on Linux (gnome-keyring or KeePassXC)
+for the OS keyring.
 
-```bash
-git clone https://github.com/solomonocheni37-eng/littmaily.git
-cd littmaily
-cargo run -p littmaily-app
+    git clone https://github.com/solomonocheni37-eng/littmaily.git
+    cd littmaily
+    cargo run -p littmaily-app
 
-
-
-```
+On first run, add an account from the sidebar; discovery fills in the
+server settings for common providers and the login is tested before
+anything is saved.
 
 Checks:
 
-```bash
-cargo check --workspace
-cargo test --workspace
-cargo test -p littmaily-app
-```
-
-Settings and account management UI are still being completed; see Roadmap.
+    cargo check --workspace
+    cargo test --workspace
 
 ## Shortcuts
 
 | Key | Action |
 |---|---|
-| Ctrl+K | Focus mail filter |
-| Enter (in filter) | Search server in current mailbox |
-| Esc | Clear filter, then unfocus |
-| c | Compose |
-| Ctrl+Enter | Send (in compose) |
-| F | Reader focus mode |
-| Shift+F | Forward |
-| E | Archive |
-| X | Delete |
-| U | Mark unread |
-| Ctrl+J | Cycle Calm / Lively / Auto |
-| Ctrl+, | Settings |
+| `Ctrl+K` | Focus mail filter |
+| `Enter` in filter | Search server in current mailbox |
+| `Esc` | Clear filter, then unfocus |
+| `c` | Compose |
+| `Ctrl+Enter` | Send (in compose) |
+| `F` | Reader focus mode |
+| `Shift+F` | Forward |
+| `E` | Archive |
+| `X` | Delete |
+| `U` | Mark unread |
+| `Ctrl+J` | Cycle Calm / Lively / Auto |
+| `Ctrl+,` | Settings |
 
 ## Roadmap
 
-- Draft Cc/Bcc and attachment persistence
-- Recipient autocomplete
-- Outbox and action completion hardening
-- Calendar and contacts UI on the `caldav` / `carddav` engines
-- Native release workflow and packaging
-- Final acceptance pass over the full mail UI
+- [ ] Calendar and contacts UI on the `caldav` / `carddav` engines
+- [ ] Native release workflow, packaging, and in-app update
+- [ ] Final acceptance pass over the full mail UI
 
 ## Licensing
 
 Littmaily uses a dual-licensing model:
 
-- **MIT**: the protocol engines, `crates/email-core`, `crates/caldav`, and
-  `crates/carddav`. Each carries its own `LICENSE-MIT`.
+- **MIT**: the protocol engines, `crates/email-core`, `crates/caldav`,
+  and `crates/carddav`. Each carries its own `LICENSE-MIT`.
 - **Business Source License 1.1**: the product, `crates/littmaily-app`,
-  `crates/storage`, and `crates/crypto`. See [`LICENSE`](LICENSE) for the
-  Additional Use Grant and alternative commercial licensing contact.
-  Change Date is **2030-07-09**, after which the BSL code converts to
-  Apache License 2.0.
+  `crates/storage`, and `crates/crypto`. See [`LICENSE`](LICENSE) for
+  the Additional Use Grant and alternative commercial licensing
+  contact. Change Date is **2030-07-09**, after which the BSL code
+  converts to Apache License 2.0.
 
 ## Contributing
 
 See [`CONTRIBUTING.md`](CONTRIBUTING.md). Note the license-by-directory
-rule before opening a pull request.
+rule before opening a pull request: small slices, one surface at a
+time, and the mail UI invariants there are never to regress.

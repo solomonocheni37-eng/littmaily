@@ -57,9 +57,54 @@ pub struct OutAttach {
 pub struct DraftView {
     pub id: i64,
     pub to: String,
+    pub cc: String,
+    pub bcc: String,
+    pub atts: Vec<OutAttach>,
     pub subject: String,
     pub body: String,
     pub created: i64,
+}
+
+#[derive(Clone)]
+pub struct OutboxView {
+    pub id: i64,
+    pub to: String,
+    pub subject: String,
+    pub status: String,
+    pub retry_count: i32,
+    pub last_error: Option<String>,
+    pub created: i64,
+    pub scheduled_for: Option<i64>,
+}
+
+impl OutboxView {
+    pub fn status_label(&self, now: i64) -> String {
+        match self.status.as_str() {
+            "sending" => "Sending".to_string(),
+            "failed" if self.retry_count >= 5 => "Failed permanently".to_string(),
+            "failed" => match self.scheduled_for {
+                Some(t) if t > now => {
+                    format!(
+                        "Failed · retry {}/5 · next in {}s",
+                        self.retry_count,
+                        t - now
+                    )
+                }
+                _ => format!("Failed · retry {}/5", self.retry_count),
+            },
+            "pending" => match self.scheduled_for {
+                Some(t) if t > now => format!("Queued · sends in {}s", t - now),
+                _ => "Queued".to_string(),
+            },
+            other => other.to_string(),
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct RecipientSuggestion {
+    pub name: String,
+    pub email: String,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -149,12 +194,28 @@ pub enum Cmd {
     SaveDraft {
         account: String,
         to: String,
+        cc: String,
+        bcc: String,
         subject: String,
         body: String,
+        atts: Vec<OutAttach>,
         id: Option<i64>,
     },
     Drafts(String),
     DeleteDraft(i64),
+    Outbox(String),
+    RetryOutbox {
+        account: String,
+        id: i64,
+    },
+    CancelOutbox {
+        account: String,
+        id: i64,
+    },
+    RecipientSuggestions {
+        account: String,
+        query: String,
+    },
     PickFiles,
     SaveAtt {
         hash: String,
@@ -231,6 +292,7 @@ pub enum Ev {
         rows: Vec<Message>,
     },
     Synced(u32),
+    SendStarted(i64),
     SendQueued(i64),
     Sent(i64),
     SendFailed {
@@ -239,6 +301,11 @@ pub enum Ev {
     },
     Drafts(Vec<DraftView>),
     DraftSaved(i64),
+    Outbox(Vec<OutboxView>),
+    RecipientSuggestions {
+        query: String,
+        items: Vec<RecipientSuggestion>,
+    },
     Picked(Vec<OutAttach>),
     SavedAtt(bool),
     AttImage {

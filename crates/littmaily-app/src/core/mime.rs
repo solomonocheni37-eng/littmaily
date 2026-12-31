@@ -234,6 +234,164 @@ pub fn html_to_text(html: &str) -> (String, Vec<String>, usize) {
     (cleaned.trim().to_string(), links, remote)
 }
 
+pub fn split_recipients(input: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for part in input.split(|c| c == ',' || c == ';' || c == '\n' || c == '\r') {
+        let mut p = part.trim().trim_matches('"').trim();
+        if let (Some(a), Some(b)) = (p.find('<'), p.rfind('>')) {
+            if b > a {
+                p = p[a + 1..b].trim();
+            }
+        }
+        if p.is_empty() {
+            continue;
+        }
+        if !out.iter().any(|x: &String| x.eq_ignore_ascii_case(p)) {
+            out.push(p.to_string());
+        }
+    }
+    out
+}
+
+pub fn normalize_recipient_list(list: &[String]) -> Vec<String> {
+    split_recipients(&list.join(","))
+}
+
+pub fn envelope_recipients(to: &[String], cc: &[String], bcc: &[String]) -> Vec<String> {
+    let mut all = to.to_vec();
+    all.extend(cc.iter().cloned());
+    all.extend(bcc.iter().cloned());
+    normalize_recipient_list(&all)
+}
+
+pub fn valid_email(addr: &str) -> bool {
+    let addr = addr.trim();
+    if addr.is_empty() || addr.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return false;
+    }
+    let mut parts = addr.split('@');
+    let (Some(local), Some(domain), None) = (parts.next(), parts.next(), parts.next()) else {
+        return false;
+    };
+    if local.is_empty()
+        || domain.is_empty()
+        || local.starts_with('.')
+        || local.ends_with('.')
+        || local.contains("..")
+    {
+        return false;
+    }
+    if !local
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || "!#$%&'*+-/=?^_`{|}~.".contains(c))
+    {
+        return false;
+    }
+    let labels: Vec<&str> = domain.split('.').collect();
+    labels.len() >= 2
+        && labels.iter().all(|l| {
+            !l.is_empty()
+                && !l.starts_with('-')
+                && !l.ends_with('-')
+                && l.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+        })
+        && labels
+            .last()
+            .map(|t| t.len() >= 2 && t.chars().all(|c| c.is_ascii_alphabetic()))
+            .unwrap_or(false)
+}
+
+pub fn invalid_recipients(to: &[String], cc: &[String], bcc: &[String]) -> Vec<String> {
+    envelope_recipients(to, cc, bcc)
+        .into_iter()
+        .filter(|a| !valid_email(a))
+        .collect()
+}
+
+pub fn draft_header_recipients(raw: &[u8], name: &str) -> Option<Vec<String>> {
+    let text = String::from_utf8_lossy(raw);
+    let mut head = text.split("\r\n\r\n").next().unwrap_or("");
+    if head == text.as_ref() {
+        head = text.split("\n\n").next().unwrap_or("");
+    }
+    let mut value: Option<String> = None;
+    for line in head.lines() {
+        if line.starts_with(' ') || line.starts_with('\t') {
+            if let Some(v) = &mut value {
+                v.push(' ');
+                v.push_str(line.trim());
+            }
+            continue;
+        }
+        if value.is_some() {
+            break;
+        }
+        if let Some((k, v)) = line.split_once(':') {
+            if k.trim().eq_ignore_ascii_case(name) {
+                value = Some(v.trim().to_string());
+            }
+        }
+    }
+    value.map(|v| split_recipients(&v))
+}
+
+pub fn suggestion_from_sender(raw: &str) -> Option<(String, String)> {
+    let email = split_recipients(raw).into_iter().next()?;
+    if !valid_email(&email) {
+        return None;
+    }
+    let name = if raw.contains('<') {
+        raw.split('<')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .trim_matches('"')
+            .trim()
+            .to_string()
+    } else {
+        String::new()
+    };
+    Some((name, email))
+}
+
+pub fn suggestions_from_vcard(raw: &str) -> Vec<(String, String)> {
+    let mut lines: Vec<String> = Vec::new();
+    for line in raw.lines() {
+        if (line.starts_with(' ') || line.starts_with('\t')) && !lines.is_empty() {
+            let last = lines.len() - 1;
+            lines[last].push_str(line.trim());
+        } else {
+            lines.push(line.trim_end_matches('\r').to_string());
+        }
+    }
+    let mut name = String::new();
+    let mut emails = Vec::new();
+    for line in &lines {
+        let Some((key, value)) = line.split_once(':') else {
+            continue;
+        };
+        let prop = key
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_uppercase();
+        if prop == "FN" {
+            name = value.trim().to_string();
+        } else if prop == "EMAIL" {
+            if let Some(email) = split_recipients(value).into_iter().next() {
+                if valid_email(&email) {
+                    emails.push(email);
+                }
+            }
+        }
+    }
+    emails
+        .into_iter()
+        .map(|email| (name.clone(), email))
+        .collect()
+}
+
 pub fn build_mime(
     from: &str,
     to: &[String],
@@ -377,6 +535,64 @@ mod tests {
         assert!(m.contains("=?UTF-8?B?"));
         assert!(m.contains("filename=\"x.png\""));
         assert!(m.contains("AQID"));
+    }
+
+    #[test]
+    fn recipients_normalize_dedupe_and_validate() {
+        assert_eq!(
+            split_recipients("Alice <Alice@Example.com>; bob@example.com, alice@example.com"),
+            vec![
+                "Alice@Example.com".to_string(),
+                "bob@example.com".to_string()
+            ]
+        );
+        assert!(valid_email("first.last+tag@sub.example.co"));
+        assert!(!valid_email("bob@"));
+        assert!(!valid_email("bob@example"));
+        assert!(!valid_email("bob@@example.com"));
+        assert_eq!(
+            envelope_recipients(
+                &["a@example.com".into()],
+                &["A@example.com".into(), "b@example.com".into()],
+                &["b@example.com".into()],
+            ),
+            vec!["a@example.com".to_string(), "b@example.com".to_string()]
+        );
+    }
+
+    #[test]
+    fn draft_headers_restore_to_and_cc_without_bcc() {
+        let raw = build_mime(
+            "me@example.com",
+            &["to@example.com".into()],
+            &["cc@example.com".into()],
+            "Hi",
+            "body",
+            &[],
+        );
+        assert_eq!(
+            draft_header_recipients(&raw, "to"),
+            Some(vec!["to@example.com".to_string()])
+        );
+        assert_eq!(
+            draft_header_recipients(&raw, "cc"),
+            Some(vec!["cc@example.com".to_string()])
+        );
+        assert_eq!(draft_header_recipients(&raw, "bcc"), None);
+    }
+
+    #[test]
+    fn suggestions_parse_sender_and_vcard() {
+        assert_eq!(
+            suggestion_from_sender("Alice Example <alice@example.com>"),
+            Some(("Alice Example".to_string(), "alice@example.com".to_string()))
+        );
+        assert_eq!(
+            suggestions_from_vcard(
+                "BEGIN:VCARD\r\nFN:Carol Example\r\nEMAIL;TYPE=WORK:carol@example.com\r\nEND:VCARD"
+            ),
+            vec![("Carol Example".to_string(), "carol@example.com".to_string())]
+        );
     }
 }
 
