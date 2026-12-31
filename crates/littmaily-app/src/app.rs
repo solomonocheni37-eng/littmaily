@@ -519,6 +519,12 @@ impl App {
 
     pub(crate) fn open_message(&mut self, m: &Message) {
         let key = (m.account_id.clone(), m.mailbox_name.clone(), m.uid);
+        // Re-clicking the row already loading or loaded must not restart
+        // the fetch: that queued a second lease behind the first and
+        // refetched the same body. Err stays retryable by clicking again.
+        if self.open_key.as_ref() == Some(&key) && !matches!(self.body, BodyState::Err(_)) {
+            return;
+        }
         self.open_key = Some(key.clone());
         self.open_seq += 1;
         self.img_requested = false;

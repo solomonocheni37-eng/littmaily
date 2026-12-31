@@ -29,6 +29,35 @@ use tokio::sync::mpsc;
 /// v1 caches carried no HTML and uncapped URLs; they must be refetched.
 pub const BODY_CACHE_VERSION: u32 = 3;
 
+/// Bodies currently being fetched, keyed by (account, mailbox, uid).
+/// Every Cmd runs in its own task, so a second Open for the same message
+/// would otherwise queue on the interactive lane and refetch a body the
+/// first task is already downloading and has not cached yet.
+static OPEN_INFLIGHT: std::sync::OnceLock<
+    Mutex<std::collections::HashSet<(String, String, i32)>>,
+> = std::sync::OnceLock::new();
+
+struct OpenClaim((String, String, i32));
+
+impl Drop for OpenClaim {
+    fn drop(&mut self) {
+        if let Some(set) = OPEN_INFLIGHT.get() {
+            set.lock().unwrap().remove(&self.0);
+        }
+    }
+}
+
+fn claim_open(account: &str, mailbox: &str, uid: i32) -> Option<OpenClaim> {
+    let key = (account.to_string(), mailbox.to_string(), uid);
+    let set = OPEN_INFLIGHT.get_or_init(|| Mutex::new(std::collections::HashSet::new()));
+    if set.lock().unwrap().insert(key.clone()) {
+        Some(OpenClaim(key))
+    } else {
+        tracing::info!("open uid {uid}: already in flight, coalescing");
+        None
+    }
+}
+
 pub type WorkerMap = Arc<
     Mutex<
         HashMap<
@@ -292,12 +321,22 @@ async fn handle(
             account,
             mailbox,
             uid,
-        } => open_body(&pool, &blobs, &ui, &ctx, account, mailbox, uid).await,
+        } => {
+            let Some(_claim) = claim_open(&account, &mailbox, uid) else {
+                return;
+            };
+            open_body(&pool, &blobs, &ui, &ctx, account, mailbox, uid).await;
+        }
         Cmd::Refetch {
             account,
             mailbox,
             uid,
         } => {
+            // Claim before clearing the cache: a refetch racing an in-flight
+            // open must not null the blob_hash that open is about to write.
+            let Some(_claim) = claim_open(&account, &mailbox, uid) else {
+                return;
+            };
             let _ = sqlx::query("UPDATE messages SET blob_hash = NULL WHERE account_id = ? AND mailbox_name = ? AND uid = ?")
                 .bind(&account).bind(&mailbox).bind(uid)
                 .execute(&pool).await;
@@ -1614,21 +1653,20 @@ async fn open_body(
                 "open uid {uid}: on screen in {}ms",
                 t_open.elapsed().as_millis()
             );
-            let (p2, b2, a2, m2) = (pool.clone(), blobs.clone(), acc_id.clone(), mailbox.clone());
-            tokio::spawn(async move {
-                if let Ok(json) = serde_json::to_vec(&body) {
-                    if let Ok(hash) = b2.save(&json).await {
-                        let _ = MessageRepository::new(&p2)
-                            .update_blob_hash(&a2, &m2, uid, &hash)
-                            .await;
-                    }
+            // Cache write stays inline AFTER emit: the message is already
+            // on screen, and holding the in-flight claim until the blob
+            // lands means a reopen after this task ends always cache-hits
+            // instead of racing the write and refetching.
+            if let Ok(json) = serde_json::to_vec(&body) {
+                if let Ok(hash) = blobs.save(&json).await {
+                    let _ = mr.update_blob_hash(&acc_id, &mailbox, uid, &hash).await;
                 }
-                if let Some(sn) = mime::clean_snippet(body.text.lines().next()) {
-                    let _ = MessageRepository::new(&p2)
-                        .update_snippet(&a2, &m2, uid, &sn.chars().take(180).collect::<String>())
-                        .await;
-                }
-            });
+            }
+            if let Some(sn) = mime::clean_snippet(body.text.lines().next()) {
+                let _ = mr
+                    .update_snippet(&acc_id, &mailbox, uid, &sn.chars().take(180).collect::<String>())
+                    .await;
+            }
         }
         Err(e) => emit(
             ui,
