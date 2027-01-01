@@ -1036,6 +1036,8 @@ impl App {
                                 Some((w, z, _)) if (*w - width).abs() < 1.0 && (*z - self.zoom).abs() < 0.01
                             );
                             if !cache_hit {
+                                // Run indices belong to the old layout.
+                                self.html_sel = None;
                                 let out = std::sync::Arc::new(rl::layout(
                                     &doc,
                                     ctx,
@@ -1068,6 +1070,38 @@ impl App {
                             }
                             let out = self.layout_cache.as_ref().unwrap().2.clone();
                             let height = out.height;
+                            let typing = ctx.memory(|m| m.focused().is_some());
+                            if !typing
+                                && self.compose.is_none()
+                                && !self.settings_open
+                                && self.setup.is_none()
+                            {
+                                let (copy, select_all_key) = ctx.input(|i| {
+                                    (
+                                        // egui turns Ctrl+C into Event::Copy and
+                                        // swallows the key event.
+                                        i.events
+                                            .iter()
+                                            .any(|e| matches!(e, egui::Event::Copy))
+                                            || (i.modifiers.command
+                                                && i.key_pressed(egui::Key::C)),
+                                        i.modifiers.command
+                                            && i.key_pressed(egui::Key::A),
+                                    )
+                                });
+                                if select_all_key {
+                                    self.html_sel = rl::select_all(&out);
+                                }
+                                if copy {
+                                    if let Some(sel) = self.html_sel {
+                                        let text = rl::selected_text(&out, sel);
+                                        if !text.trim().is_empty() {
+                                            ctx.copy_text(text);
+                                        }
+                                    }
+                                }
+                            }
+                            let mut html_sel = self.html_sel;
                             let so = egui::ScrollArea::vertical()
                                 .id_salt(format!(
                                     "reader-html:{}:{}:{}:{}",
@@ -1078,18 +1112,74 @@ impl App {
                                     ui.add_space(12.0);
                                     let (rect, resp) = ui.allocate_exact_size(
                                         egui::vec2(width, height),
-                                        egui::Sense::click(),
+                                        egui::Sense::click_and_drag(),
                                     );
                                     let clip = ui.clip_rect();
                                     let painter = ui.painter().with_clip_rect(clip);
-                                    rl::paint(&out, &painter, rect.min, clip, &self.images);
+                                    rl::paint(
+                                        &out,
+                                        &painter,
+                                        rect.min,
+                                        clip,
+                                        &self.images,
+                                        html_sel,
+                                    );
                                     painter.rect_stroke(
                                         rect,
                                         2.0,
                                         egui::Stroke::new(1.0_f32, theme::SURFACE_HI),
                                         egui::StrokeKind::Inside,
                                     );
-                                    if resp.clicked() {
+                                    if resp.drag_started_by(egui::PointerButton::Primary) {
+                                        ui.ctx().memory_mut(|m| {
+                                            if let Some(id) = m.focused() {
+                                                m.surrender_focus(id);
+                                            }
+                                        });
+                                        let start = ui
+                                            .ctx()
+                                            .input(|i| i.pointer.press_origin())
+                                            .or_else(|| resp.interact_pointer_pos());
+                                        if let Some(p) = start {
+                                            html_sel = rl::text_pos_at(
+                                                &out,
+                                                rect.min,
+                                                p,
+                                                ui.ctx(),
+                                            )
+                                            .map(|a| rl::Selection {
+                                                anchor: a,
+                                                focus: a,
+                                            });
+                                        }
+                                    }
+                                    if resp.dragged_by(egui::PointerButton::Primary) {
+                                        if let (Some(sel), Some(p)) =
+                                            (html_sel.as_mut(), resp.interact_pointer_pos())
+                                        {
+                                            if let Some(f) = rl::text_pos_at(
+                                                &out,
+                                                rect.min,
+                                                p,
+                                                ui.ctx(),
+                                            ) {
+                                                sel.focus = f;
+                                            }
+                                        }
+                                    }
+                                    if resp.double_clicked() {
+                                        if let Some(p) = resp.interact_pointer_pos() {
+                                            if rl::link_at(&out, rect.min, p).is_none() {
+                                                html_sel = rl::word_selection(
+                                                    &out,
+                                                    rect.min,
+                                                    p,
+                                                    ui.ctx(),
+                                                );
+                                            }
+                                        }
+                                    } else if resp.clicked() {
+                                        html_sel = None;
                                         if let Some(p) = resp.interact_pointer_pos() {
                                             if let Some(url) = rl::link_at(&out, rect.min, p) {
                                                 open_link = Some(url);
@@ -1098,11 +1188,13 @@ impl App {
                                     }
                                     if resp.hovered() {
                                         if let Some(p) = resp.hover_pos() {
-                                            if rl::link_at(&out, rect.min, p).is_some() {
-                                                ui.ctx().set_cursor_icon(
-                                                    egui::CursorIcon::PointingHand,
-                                                );
-                                            }
+                                            let icon =
+                                                if rl::link_at(&out, rect.min, p).is_some() {
+                                                    egui::CursorIcon::PointingHand
+                                                } else {
+                                                    egui::CursorIcon::Text
+                                                };
+                                            ui.ctx().set_cursor_icon(icon);
                                         }
                                     }
                                     if !b.atts.is_empty() {
@@ -1111,6 +1203,7 @@ impl App {
                                     }
                                     ui.add_space(16.0);
                                 });
+                            self.html_sel = html_sel;
                             self.read_offset = so.state.offset.y;
                             self.read_content = so.content_size.y;
                         } else {

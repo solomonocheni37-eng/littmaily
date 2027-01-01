@@ -135,6 +135,7 @@ pub struct App {
     pub(crate) identicons: std::cell::RefCell<HashMap<String, egui::TextureHandle>>,
     pub(crate) doc: Option<std::sync::Arc<render::Doc>>,
     pub(crate) layout_cache: Option<(f32, f32, std::sync::Arc<rl::Out>)>,
+    pub(crate) html_sel: Option<rl::Selection>,
     pub(crate) zoom: f32,
     pub(crate) html_mode: bool,
     pub(crate) read_mode: bool,
@@ -262,6 +263,7 @@ impl App {
             identicons: std::cell::RefCell::new(HashMap::new()),
             doc: None,
             layout_cache: None,
+            html_sel: None,
             zoom: 1.0,
             html_mode: true,
             read_mode: false,
@@ -734,6 +736,12 @@ impl App {
                         if let Some(inbox) =
                             boxes.iter().find(|b| b.name.eq_ignore_ascii_case("INBOX"))
                         {
+                            if self.mailbox != inbox.name
+                                && self.mailbox.eq_ignore_ascii_case(&inbox.name)
+                            {
+                                self.mailbox = inbox.name.clone();
+                                self.load_page(true);
+                            }
                             if inbox.unread_count == 0
                                 && self
                                     .mailboxes
@@ -845,7 +853,8 @@ impl App {
                 } => {
                     if Some(&account) == self.selected.as_ref() {
                         self.core.send(Cmd::Mailboxes(account.clone()));
-                        if mailbox == self.mailbox {
+                        if mailbox.eq_ignore_ascii_case(&self.mailbox) {
+                            self.mailbox = mailbox.clone();
                             self.load_page(true);
                             if count > 0 {
                                 self.toasts.push(
@@ -1292,7 +1301,7 @@ impl eframe::App for App {
                         i.key_pressed(egui::Key::X),
                         i.key_pressed(egui::Key::S),
                         i.key_pressed(egui::Key::U),
-                        i.key_pressed(egui::Key::C),
+                        !i.modifiers.command && i.key_pressed(egui::Key::C),
                         i.key_pressed(egui::Key::R),
                         i.modifiers.shift && i.key_pressed(egui::Key::F),
                         !i.modifiers.shift && i.key_pressed(egui::Key::F),
@@ -1381,7 +1390,9 @@ impl eframe::App for App {
                 self.read_mode = false;
             }
             if esc {
-                if self.read_mode {
+                if self.html_sel.take().is_some() {
+                    // Esc clears the text selection first.
+                } else if self.read_mode {
                     self.read_mode = false;
                 } else if self.confirm_url.is_some() {
                     self.confirm_url = None;

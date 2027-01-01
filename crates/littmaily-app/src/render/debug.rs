@@ -116,13 +116,15 @@ fn paint_list(out: &Out) -> String {
                 size,
                 color,
                 bold,
+                w,
             } => {
                 let _ = writeln!(
                     s,
-                    "{i:04} TEXT  x={:7.1} y={:7.1} size={:5.1} bold={} color={} \"{}\"",
+                    "{i:04} TEXT  x={:7.1} y={:7.1} size={:5.1} w={:6.1} bold={} color={} \"{}\"",
                     pos.x,
                     pos.y,
                     size,
+                    w,
                     bold,
                     hex(*color),
                     clip(text, 90),
@@ -171,9 +173,7 @@ fn paint_list(out: &Out) -> String {
 fn right_edge(c: &Cmd) -> f32 {
     match c {
         Cmd::Rect { rect, .. } | Cmd::Image { rect, .. } | Cmd::Link { rect, .. } => rect.right(),
-        Cmd::Text {
-            pos, text, size, ..
-        } => pos.x + text.chars().count() as f32 * size * 0.52,
+        Cmd::Text { pos, w, .. } => pos.x + w,
         Cmd::Line { a, b, .. } => a.x.max(b.x),
     }
 }

@@ -23,6 +23,7 @@ pub enum Cmd {
         size: f32,
         color: Color32,
         bold: bool,
+        w: f32,
     },
     Line {
         a: Pos2,
@@ -117,9 +118,10 @@ fn scale(c: &mut Cmd, z: f32) {
             }
             *radius *= z;
         }
-        Cmd::Text { pos, size, .. } => {
+        Cmd::Text { pos, size, w, .. } => {
             *pos = sp(*pos, z);
             *size *= z;
+            *w *= z;
         }
         Cmd::Line { a, b, w, .. } => {
             *a = sp(*a, z);
@@ -166,9 +168,18 @@ impl<'a> M<'a> {
             / self.z
     }
 
-    fn longest_word(&self, s: &str, size: f32) -> f32 {
+    fn longest_word(&self, s: &str, size: f32, breakable: bool) -> f32 {
+        // Cap one token's min-content claim. A 300-char URL would otherwise
+        // demand its full width as a column minimum and crush siblings in
+        // the squeeze branch, even though the inline breaker can split it.
+        // Preformatted text is exempt: there, splitting is not allowed.
+        let cap = if breakable {
+            (size * 18.0).clamp(160.0, 360.0)
+        } else {
+            f32::MAX
+        };
         s.split_whitespace()
-            .map(|w| self.tw(w, size))
+            .map(|w| self.tw(w, size).min(cap))
             .fold(0.0, f32::max)
     }
 
@@ -194,13 +205,20 @@ impl<'a> M<'a> {
             };
             ((natural_w * fit).max(1.0), (natural_h * fit).max(1.0))
         } else {
-            // Not loaded / blocked: reserve plausible space so layout doesn't collapse.
+            // Not loaded / blocked: reserve plausible space so layout doesn't
+            // collapse. The reserve must fit the column too: a blocked
+            // 1200px banner otherwise paints at full width inside its cell,
+            // even though the loaded texture would have been scaled down.
+            let cap = basis.max(16.0);
             match (dw, dh) {
-                (Some(w), Some(h)) => (w.max(1.0), h.max(1.0)),
+                (Some(w), Some(h)) => {
+                    let k = if w > cap { cap / w } else { 1.0 };
+                    ((w * k).max(1.0), (h * k).max(1.0))
+                }
                 // Guessing a tall aspect reserved huge blank bands before load.
                 // Reserve a modest strip; the real aspect arrives with the texture.
-                (Some(w), None) => (w.max(1.0), 24.0),
-                (None, Some(h)) => ((h * 2.0).clamp(16.0, basis.max(16.0)), h.max(1.0)),
+                (Some(w), None) => (w.min(cap).max(1.0), 24.0),
+                (None, Some(h)) => ((h * 2.0).clamp(16.0, cap), h.max(1.0)),
                 (None, None) => (24.0, 24.0),
             }
         }
@@ -279,7 +297,7 @@ impl<'a> M<'a> {
         for c in &el.children {
             match c {
                 Node::Text(t) => {
-                    acc.min = acc.min.max(self.longest_word(t, st.font_size));
+                    acc.min = acc.min.max(self.longest_word(t, st.font_size, !st.pre));
                     line += self.tw(t, st.font_size);
                 }
                 Node::El(ci) => {
@@ -558,6 +576,7 @@ impl<'a> M<'a> {
                 size: parent.font_size,
                 color: st.color,
                 bold: false,
+                w: 0.0,
             });
         }
 
@@ -865,6 +884,7 @@ impl<'a> M<'a> {
                     size: it.size,
                     color: it.color,
                     bold: it.bold,
+                    w: it.w,
                 });
                 if it.underline {
                     let uy = ty + it.size * 1.08;
@@ -1184,9 +1204,10 @@ pub fn paint(
     origin: Pos2,
     clip: Rect,
     images: &HashMap<String, egui::TextureHandle>,
+    selection: Option<Selection>,
 ) {
     let off = origin.to_vec2();
-    for cmd in &out.cmds {
+    for (cmd_idx, cmd) in out.cmds.iter().enumerate() {
         match cmd {
             Cmd::Rect {
                 rect,
@@ -1216,10 +1237,22 @@ pub fn paint(
                 size,
                 color,
                 bold,
+                w,
             } => {
                 let p = *pos + off;
                 if p.y + *size < clip.top() || p.y > clip.bottom() {
                     continue;
+                }
+                if let Some(sel) = selection {
+                    if let Some(r) =
+                        selection_rect(sel, cmd_idx, *pos, text, *size, *w, painter.ctx())
+                    {
+                        painter.rect_filled(
+                            r.translate(off),
+                            2.0,
+                            Color32::from_rgba_unmultiplied(64, 128, 255, 90),
+                        );
+                    }
                 }
                 let g = painter.layout_no_wrap(text.clone(), font(*size), *color);
                 // Faux bold: egui has no bold face loaded; a sub-pixel second
@@ -1305,6 +1338,278 @@ pub fn link_at(out: &Out, origin: Pos2, p: Pos2) -> Option<String> {
         }
     }
     None
+}
+
+// ---------------- text selection over the display list ----------------
+
+/// A caret position inside one text run. Reading order is display-list
+/// order, which is row-major across table cells.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct TextPos {
+    pub cmd: usize,
+    pub byte: usize,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Selection {
+    pub anchor: TextPos,
+    pub focus: TextPos,
+}
+
+impl Selection {
+    pub fn ordered(&self) -> (TextPos, TextPos) {
+        if (self.anchor.cmd, self.anchor.byte) <= (self.focus.cmd, self.focus.byte) {
+            (self.anchor, self.focus)
+        } else {
+            (self.focus, self.anchor)
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.anchor == self.focus
+    }
+}
+
+fn selectable(text: &str, w: f32) -> bool {
+    w > 0.0 && !text.trim().is_empty()
+}
+
+fn clamp_byte(text: &str, mut byte: usize) -> usize {
+    byte = byte.min(text.len());
+    while byte > 0 && !text.is_char_boundary(byte) {
+        byte -= 1;
+    }
+    byte
+}
+
+fn selected_range(sel: Selection, cmd: usize, text: &str) -> Option<(usize, usize)> {
+    let (a, b) = sel.ordered();
+    if cmd < a.cmd || cmd > b.cmd {
+        return None;
+    }
+    let start = if cmd == a.cmd { a.byte } else { 0 };
+    let end = if cmd == b.cmd { b.byte } else { text.len() };
+    let start = clamp_byte(text, start);
+    let end = clamp_byte(text, end);
+    if start >= end {
+        None
+    } else {
+        Some((start, end))
+    }
+}
+
+fn run_width(ctx: &egui::Context, text: &str, size: f32) -> f32 {
+    if text.is_empty() {
+        return 0.0;
+    }
+    ctx.fonts(|f| f.layout_no_wrap(text.to_string(), font(size), Color32::BLACK))
+        .size()
+        .x
+}
+
+/// Nearest caret position to a screen point. Vertical distance dominates,
+/// so dragging into a cell gap or margin still lands on the intended line.
+pub fn text_pos_at(out: &Out, origin: Pos2, p: Pos2, ctx: &egui::Context) -> Option<TextPos> {
+    let local = p - origin.to_vec2();
+    let mut best: Option<(f32, usize)> = None;
+    for (i, cmd) in out.cmds.iter().enumerate() {
+        let Cmd::Text {
+            pos, text, size, w, ..
+        } = cmd
+        else {
+            continue;
+        };
+        if !selectable(text, *w) {
+            continue;
+        }
+        let dy = if local.y < pos.y {
+            pos.y - local.y
+        } else if local.y > pos.y + size * 1.25 {
+            local.y - (pos.y + size * 1.25)
+        } else {
+            0.0
+        };
+        let dx = if local.x < pos.x {
+            pos.x - local.x
+        } else if local.x > pos.x + w {
+            local.x - (pos.x + w)
+        } else {
+            0.0
+        };
+        let score = dy * 10_000.0 + dx;
+        if best.map(|(s, _)| score < s).unwrap_or(true) {
+            best = Some((score, i));
+        }
+    }
+    let (_, idx) = best?;
+    let Cmd::Text {
+        pos, text, size, ..
+    } = &out.cmds[idx]
+    else {
+        return None;
+    };
+    let mut best_byte = 0usize;
+    let mut best_dist = f32::MAX;
+    for (byte, _) in text
+        .char_indices()
+        .chain(std::iter::once((text.len(), ' ')))
+    {
+        let x = pos.x + run_width(ctx, &text[..byte], *size);
+        let d = (x - local.x).abs();
+        if d < best_dist {
+            best_dist = d;
+            best_byte = byte;
+        }
+    }
+    Some(TextPos {
+        cmd: idx,
+        byte: best_byte,
+    })
+}
+
+pub fn word_selection(
+    out: &Out,
+    origin: Pos2,
+    p: Pos2,
+    ctx: &egui::Context,
+) -> Option<Selection> {
+    let at = text_pos_at(out, origin, p, ctx)?;
+    let Cmd::Text { text, .. } = &out.cmds[at.cmd] else {
+        return None;
+    };
+    let is_word = |c: char| c.is_alphanumeric() || c == '_' || c == '-';
+    let mut start = at.byte;
+    while start > 0 {
+        let prev = text[..start].chars().next_back()?;
+        if !is_word(prev) {
+            break;
+        }
+        start -= prev.len_utf8();
+    }
+    let mut end = at.byte;
+    while end < text.len() {
+        let next = text[end..].chars().next()?;
+        if !is_word(next) {
+            break;
+        }
+        end += next.len_utf8();
+    }
+    if start >= end {
+        None
+    } else {
+        Some(Selection {
+            anchor: TextPos {
+                cmd: at.cmd,
+                byte: start,
+            },
+            focus: TextPos {
+                cmd: at.cmd,
+                byte: end,
+            },
+        })
+    }
+}
+
+pub fn select_all(out: &Out) -> Option<Selection> {
+    let mut first: Option<TextPos> = None;
+    let mut last: Option<TextPos> = None;
+    for (i, cmd) in out.cmds.iter().enumerate() {
+        if let Cmd::Text { text, w, .. } = cmd {
+            if selectable(text, *w) {
+                if first.is_none() {
+                    first = Some(TextPos { cmd: i, byte: 0 });
+                }
+                last = Some(TextPos {
+                    cmd: i,
+                    byte: text.len(),
+                });
+            }
+        }
+    }
+    Some(Selection {
+        anchor: first?,
+        focus: last?,
+    })
+}
+
+/// Copy text in reading order. Same-row cell gaps become tabs, row and
+/// line breaks become newlines, matching browser table copy.
+pub fn selected_text(out: &Out, sel: Selection) -> String {
+    let mut text_out = String::new();
+    let mut prev: Option<(Pos2, f32, f32)> = None;
+    for (i, cmd) in out.cmds.iter().enumerate() {
+        let Cmd::Text {
+            pos,
+            text,
+            size,
+            w,
+            ..
+        } = cmd
+        else {
+            continue;
+        };
+        if *w <= 0.0 {
+            continue;
+        }
+        let Some((s, e)) = selected_range(sel, i, text) else {
+            continue;
+        };
+        let seg = &text[s..e];
+        if seg.is_empty() {
+            continue;
+        }
+        let seg_x = pos.x + w * (s as f32 / text.len().max(1) as f32);
+        let seg_right = pos.x + w * (e as f32 / text.len().max(1) as f32);
+        if !text_out.is_empty()
+            && !text_out.ends_with(char::is_whitespace)
+            && !seg.starts_with(char::is_whitespace)
+        {
+            if let Some((ppos, psize, pright)) = prev {
+                if (pos.y - ppos.y).abs() > psize * 0.6 || seg_x < pright - 1.0 {
+                    text_out.push('\n');
+                } else if seg_x > pright + psize * 0.8 {
+                    text_out.push('\t');
+                } else {
+                    text_out.push(' ');
+                }
+            }
+        }
+        text_out.push_str(seg);
+        prev = Some((*pos, *size, seg_right));
+    }
+    text_out
+}
+
+fn selection_rect(
+    sel: Selection,
+    cmd_idx: usize,
+    pos: Pos2,
+    text: &str,
+    size: f32,
+    w: f32,
+    ctx: &egui::Context,
+) -> Option<Rect> {
+    if w <= 0.0 {
+        return None;
+    }
+    let (s, e) = selected_range(sel, cmd_idx, text)?;
+    let x0 = if s == 0 {
+        pos.x
+    } else {
+        pos.x + run_width(ctx, &text[..s], size)
+    };
+    let x1 = if e == text.len() {
+        pos.x + w
+    } else {
+        pos.x + run_width(ctx, &text[..e], size)
+    };
+    if x1 <= x0 {
+        return None;
+    }
+    Some(Rect::from_min_size(
+        Pos2::new(x0, pos.y - size * 0.08),
+        egui::vec2(x1 - x0, size * 1.28),
+    ))
 }
 
 #[cfg(test)]
@@ -1507,6 +1812,144 @@ mod tests {
             "Status header split: {:?}",
             texts(&o)
         );
+    }
+
+    #[test]
+    fn long_link_does_not_crush_sibling_columns() {
+        // Regression: one unbroken URL claimed its full width as
+        // min-content and squeezed the Job column below its minimum.
+        let link = "a".repeat(240);
+        let html = format!(
+            "<table width=\"598\"><tr>\
+             <th style=\"width:24px;padding:16px 0 16px 16px;font-size:14px\">Status</th>\
+             <th style=\"padding:16px;font-size:14px\">Job</th>\
+             <th style=\"padding:16px;font-size:14px\">Link</th>\
+             <th style=\"padding:16px;font-size:14px\">Annotations</th></tr>\
+             <tr><td style=\"padding:16px\">x</td>\
+             <td style=\"padding:16px;font-size:14px\">Release build windows-x86_64</td>\
+             <td style=\"padding:16px;font-size:14px\"><a href=\"https://example.com\">https://example.com/{link}</a></td>\
+             <td style=\"padding:16px\">1</td></tr></table>"
+        );
+        let o = lay(&html, 630.0);
+        let entry = o
+            .tables
+            .iter()
+            .find(|t| t.contains("n=4"))
+            .expect("four-column table in dump");
+        let cols: Vec<f32> = entry
+            .split("cols=[")
+            .nth(1)
+            .and_then(|rest| rest.split(']').next())
+            .expect("cols in dump")
+            .split(',')
+            .map(|v| v.trim().parse().expect("column width"))
+            .collect();
+        assert_eq!(cols.len(), 4, "{entry}");
+        assert!(cols[1] >= 135.0, "Job column crushed: {cols:?}");
+        assert!(cols[2] <= 340.0, "link column hogging: {cols:?}");
+        assert!(cols[3] >= 85.0, "Annotations crushed: {cols:?}");
+    }
+
+    #[test]
+    fn wide_blocked_image_fits_its_column() {
+        // Regression: a blocked 1200px banner reserved its full declared
+        // width inside the cell, overflowing the table.
+        let o = lay(
+            "<table width=\"598\"><tr>\
+             <th style=\"width:24px;padding:16px 0 16px 16px;font-size:14px\">Status</th>\
+             <th style=\"padding:16px;font-size:14px\">Job</th>\
+             <th style=\"padding:16px;font-size:14px\">Banner</th>\
+             <th style=\"padding:16px;font-size:14px\">Annotations</th></tr>\
+             <tr><td style=\"padding:16px\">x</td>\
+             <td style=\"padding:16px;font-size:14px\">Release build windows-x86_64</td>\
+             <td style=\"padding:16px\"><img src=\"banner\" width=\"1200\" height=\"200\"></td>\
+             <td style=\"padding:16px\">1</td></tr></table>",
+            630.0,
+        );
+        let entry = o
+            .tables
+            .iter()
+            .find(|t| t.contains("n=4"))
+            .expect("four-column table in dump");
+        let cols: Vec<f32> = entry
+            .split("cols=[")
+            .nth(1)
+            .and_then(|rest| rest.split(']').next())
+            .expect("cols in dump")
+            .split(',')
+            .map(|v| v.trim().parse().expect("column width"))
+            .collect();
+        assert!(cols[1] >= 135.0, "Job column crushed: {cols:?}");
+        assert!(cols[3] >= 85.0, "Annotations crushed: {cols:?}");
+        let img_w = o
+            .cmds
+            .iter()
+            .filter_map(|c| match c {
+                Cmd::Image { rect, .. } => Some(rect.width()),
+                _ => None,
+            })
+            .fold(0.0f32, f32::max);
+        assert!(img_w <= cols[2], "banner {img_w} wider than its column {cols:?}");
+    }
+
+    #[test]
+    fn selection_copies_across_table_cells_in_reading_order() {
+        let o = lay(
+            "<table width=\"598\"><tr>\
+             <th style=\"padding:16px;font-size:14px\">Status</th>\
+             <th style=\"padding:16px;font-size:14px\">Annotations</th></tr>\
+             <tr><td style=\"padding:16px\">x</td>\
+             <td style=\"padding:16px\">1</td></tr></table>",
+            630.0,
+        );
+        let sel = select_all(&o).expect("selection");
+        assert_eq!(selected_text(&o, sel), "Status\tAnnotations\nx\t1");
+    }
+
+    #[test]
+    fn text_pos_at_and_partial_selection_hit_the_right_run() {
+        let o = lay(
+            "<table width=\"598\"><tr>\
+             <th style=\"padding:16px;font-size:14px\">Status</th>\
+             <th style=\"padding:16px;font-size:14px\">Annotations</th></tr></table>",
+            630.0,
+        );
+        let find = |want: &str| {
+            o.cmds
+                .iter()
+                .enumerate()
+                .find_map(|(i, c)| match c {
+                    Cmd::Text { pos, text, .. } if text == want => Some((i, *pos)),
+                    _ => None,
+                })
+                .expect("run")
+        };
+        let (status_i, _) = find("Status");
+        let (ann_i, ann_pos) = find("Annotations");
+        // Fonts only exist inside a pass, same as lay() above.
+        let ctx = egui::Context::default();
+        let mut hit = None;
+        let mut word = None;
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            hit = text_pos_at(&o, Pos2::ZERO, ann_pos + egui::vec2(2.0, 2.0), ctx);
+            word = word_selection(&o, Pos2::ZERO, ann_pos + egui::vec2(20.0, 2.0), ctx);
+        });
+        let at = hit.expect("hit");
+        assert_eq!(at.cmd, ann_i);
+        assert!(at.byte <= 2, "byte {}", at.byte);
+        let sel = Selection {
+            anchor: TextPos {
+                cmd: status_i,
+                byte: 2,
+            },
+            focus: TextPos {
+                cmd: ann_i,
+                byte: 4,
+            },
+        };
+        assert_eq!(selected_text(&o, sel), "atus\tAnno");
+        let word = word.expect("word");
+        assert_eq!(selected_text(&o, word), "Annotations");
     }
 
     #[test]
