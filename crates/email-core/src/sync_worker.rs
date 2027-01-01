@@ -9,7 +9,7 @@ use std::time::Duration as StdDuration;
 use tokio::sync::{broadcast, mpsc};
 use tokio::time::sleep;
 
-const IMAP_IDLE_TIMEOUT_SECS: u64 = 25 * 60;
+const IMAP_IDLE_TIMEOUT_SECS: u64 = 60;
 
 #[derive(Debug)]
 pub enum SyncCommand {
@@ -17,13 +17,19 @@ pub enum SyncCommand {
     Pause,
     Resume,
     ForceResync,
+    Persisted { batch: u64, up_to: u32 },
 }
 
 #[derive(Debug, Clone)]
 pub enum SyncEvent {
     Connected,
     Disconnected(String),
-    NewMessages(Vec<MessageHeader>),
+    NewMessages {
+        headers: Vec<MessageHeader>,
+        initial: bool,
+        batch: u64,
+        highest: u32,
+    },
     StateSync(Vec<(u32, Vec<OwnedFlag>)>),
     SyncComplete,
     Error(String),
@@ -40,6 +46,11 @@ pub struct SyncWorker<S: TokenStore + 'static> {
     cmd_rx: mpsc::Receiver<SyncCommand>,
     event_tx: broadcast::Sender<SyncEvent>,
     last_uid_next: u32,
+    baselined: bool,
+    next_batch: u64,
+    shutdown: bool,
+    state_synced_at: Option<std::time::Instant>,
+    idle_woke_data: bool,
     is_paused: bool,
     pub sync_window: String,
 }
@@ -62,6 +73,11 @@ impl<S: TokenStore + 'static> SyncWorker<S> {
             cmd_rx,
             event_tx,
             last_uid_next: 1,
+            baselined: false,
+            next_batch: 1,
+            shutdown: false,
+            state_synced_at: None,
+            idle_woke_data: false,
             is_paused: false,
             sync_window,
         }
@@ -72,7 +88,7 @@ impl<S: TokenStore + 'static> SyncWorker<S> {
         let max_backoff = StdDuration::from_secs(15 * 60);
 
         loop {
-            if self.process_commands() {
+            if self.shutdown || self.process_commands() {
                 return;
             }
 
@@ -135,7 +151,7 @@ impl<S: TokenStore + 'static> SyncWorker<S> {
             }
 
             loop {
-                if self.process_commands() {
+                if self.shutdown || self.process_commands() {
                     return;
                 }
                 if self.is_paused {
@@ -146,16 +162,39 @@ impl<S: TokenStore + 'static> SyncWorker<S> {
                     self.emit(SyncEvent::Error(format!("Fetch error: {}", e)));
                     break;
                 }
-                match self.fetch_state_sync(&mut session).await {
-                    Ok(updates) => {
-                        if !updates.is_empty() {
-                            self.emit(SyncEvent::StateSync(updates));
+                let state_due = self.idle_woke_data
+                    || self
+                        .state_synced_at
+                        .map(|t| t.elapsed() >= StdDuration::from_secs(300))
+                        .unwrap_or(true);
+                self.idle_woke_data = false;
+                if state_due {
+                    let t_state = std::time::Instant::now();
+                    match self.fetch_state_sync(&mut session).await {
+                        Ok(updates) => {
+                            tracing::info!(
+                                "sync {}: state {} flag(s) in {}ms",
+                                self.mailbox,
+                                updates.len(),
+                                t_state.elapsed().as_millis()
+                            );
+                            if !updates.is_empty() {
+                                self.emit(SyncEvent::StateSync(updates));
+                            }
+                        }
+                        Err(e) => {
+                            self.emit(SyncEvent::Error(format!("State sync error: {}", e)));
+                            break;
                         }
                     }
-                    Err(e) => {
-                        self.emit(SyncEvent::Error(format!("State sync error: {}", e)));
-                        break;
-                    }
+                    self.state_synced_at = Some(std::time::Instant::now());
+                }
+                if Self::drain_unsolicited_exists(&mut session) {
+                    tracing::info!(
+                        "sync {}: unsolicited EXISTS during fetch, refetching",
+                        self.mailbox
+                    );
+                    continue;
                 }
                 self.emit(SyncEvent::SyncComplete);
 
@@ -165,11 +204,19 @@ impl<S: TokenStore + 'static> SyncWorker<S> {
                     break;
                 }
 
+                tracing::info!("idle {}: entering", self.mailbox);
                 let (idle_future, _stop_source) =
                     idle_handle.wait_with_timeout(StdDuration::from_secs(IMAP_IDLE_TIMEOUT_SECS));
 
                 match idle_future.await {
-                    Ok(_) => {}
+                    Ok(async_imap::extensions::idle::IdleResponse::Timeout) => {
+                        tracing::info!("idle {}: timeout, polling", self.mailbox);
+                        self.idle_woke_data = false;
+                    }
+                    Ok(_) => {
+                        tracing::info!("idle {}: new data", self.mailbox);
+                        self.idle_woke_data = true;
+                    }
                     Err(e) => {
                         self.emit(SyncEvent::Error(format!("IDLE wait error: {}", e)));
                         break;
@@ -202,7 +249,8 @@ impl<S: TokenStore + 'static> SyncWorker<S> {
             .await
             .map_err(|e| e.to_string())?;
 
-        let mut new_headers = Vec::with_capacity(64);
+        let initial_cycle = !self.baselined;
+        let mut batch_headers: Vec<MessageHeader> = Vec::with_capacity(300);
         let mut highest_uid_seen = self.last_uid_next.saturating_sub(1);
 
         while let Some(fetch_result) = stream.next().await {
@@ -212,18 +260,139 @@ impl<S: TokenStore + 'static> SyncWorker<S> {
                     if uid > highest_uid_seen {
                         highest_uid_seen = uid;
                     }
-                    if let Some(header) = Self::parse_fetch_to_header(&fetch) {
-                        new_headers.push(header);
+                    match Self::parse_fetch_to_header(&fetch) {
+                        Some(header) => batch_headers.push(header),
+                        None => {
+                            tracing::warn!(
+                                "sync {}: uid {uid} unreadable envelope, quarantined",
+                                self.mailbox
+                            );
+                            batch_headers.push(Self::placeholder_header(
+                                uid,
+                                fetch.flags().map(|f| (&f).into()).collect(),
+                                fetch.size.unwrap_or(0),
+                            ));
+                        }
+                    }
+                    if batch_headers.len() >= 300 {
+                        batch_headers.sort_by_key(|h| h.uid);
+                        let chunk_highest = batch_headers.last().map(|h| h.uid).unwrap_or(uid);
+                        let chunk = std::mem::take(&mut batch_headers);
+                        self.emit_and_wait_ack(chunk, initial_cycle, chunk_highest, false)
+                            .await?;
                     }
                 }
             }
         }
 
-        if !new_headers.is_empty() {
-            self.emit(SyncEvent::NewMessages(new_headers));
+        if !batch_headers.is_empty() {
+            batch_headers.sort_by_key(|h| h.uid);
+            let chunk = std::mem::take(&mut batch_headers);
+            self.emit_and_wait_ack(chunk, initial_cycle, highest_uid_seen, true)
+                .await?;
         }
-        self.last_uid_next = highest_uid_seen + 1;
+        self.baselined = true;
         Ok(())
+    }
+
+    async fn emit_and_wait_ack(
+        &mut self,
+        headers: Vec<MessageHeader>,
+        initial: bool,
+        highest: u32,
+        final_chunk: bool,
+    ) -> Result<(), String> {
+        let batch = self.next_batch;
+        self.next_batch = self.next_batch.wrapping_add(1);
+        if self.next_batch == 0 {
+            self.next_batch = 1;
+        }
+        self.emit(SyncEvent::NewMessages { headers, initial, batch, highest });
+        let deadline = tokio::time::Instant::now() + StdDuration::from_secs(15);
+        loop {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                return Err(format!("persist ack timeout batch {batch}"));
+            }
+            match tokio::time::timeout(remaining, self.cmd_rx.recv()).await {
+                Err(_) => return Err(format!("persist ack timeout batch {batch}")),
+                Ok(None) => return Err("command channel closed during persist ack".into()),
+                Ok(Some(SyncCommand::Persisted { batch: b, up_to })) => {
+                    match self.apply_ack(batch, highest, b, up_to, final_chunk) {
+                        Some(acked) if acked >= highest => return Ok(()),
+                        Some(acked) => {
+                            return Err(format!(
+                                "partial persist ack batch {batch}: acked {acked} of {highest}"
+                            ));
+                        }
+                        None => {
+                            tracing::warn!(
+                                "sync {}: ignoring stale ack batch {b}, pending {batch}",
+                                self.mailbox
+                            );
+                        }
+                    }
+                }
+                Ok(Some(SyncCommand::Pause)) => self.is_paused = true,
+                Ok(Some(SyncCommand::Resume)) => self.is_paused = false,
+                Ok(Some(SyncCommand::ForceResync)) => {
+                    tracing::warn!("sync {}: ForceResync ignored during persist ack", self.mailbox);
+                }
+                Ok(Some(SyncCommand::Shutdown)) => {
+                    self.shutdown = true;
+                    return Err("shutdown during persist ack".into());
+                }
+            }
+        }
+    }
+
+    fn apply_ack(
+        &mut self,
+        pending: u64,
+        highest: u32,
+        batch: u64,
+        up_to: u32,
+        final_chunk: bool,
+    ) -> Option<u32> {
+        if batch != pending {
+            return None;
+        }
+        let floor = self.last_uid_next.saturating_sub(1);
+        let acked = up_to.min(highest).max(floor.min(highest));
+        self.last_uid_next = acked.saturating_add(1);
+        if final_chunk && acked >= highest {
+            self.baselined = true;
+        }
+        Some(acked)
+    }
+
+    fn placeholder_header(uid: u32, flags: Vec<OwnedFlag>, size: u32) -> MessageHeader {
+        MessageHeader {
+            uid,
+            subject: "(unreadable message)".into(),
+            from: String::new(),
+            date: None,
+            flags,
+            size,
+            attachment_names: None,
+            snippet: None,
+            message_id: None,
+            in_reply_to: None,
+            references: Vec::new(),
+            thread_id: format!("fallback-{uid}"),
+            thread_subject: "(unreadable message)".into(),
+            quarantined: true,
+        }
+    }
+
+    fn drain_unsolicited_exists(session: &mut Session<ImapStream>) -> bool {
+        let mut exists = false;
+        while let Ok(resp) = session.unsolicited_responses.try_recv() {
+            if matches!(resp, async_imap::types::UnsolicitedResponse::Exists(_)) {
+                exists = true;
+            }
+        }
+        exists
     }
 
     async fn fetch_state_sync(
@@ -305,6 +474,7 @@ impl<S: TokenStore + 'static> SyncWorker<S> {
             references: threading.references,
             thread_id: threading.thread_id,
             thread_subject: threading.thread_subject,
+            quarantined: false,
         })
     }
 
@@ -314,8 +484,15 @@ impl<S: TokenStore + 'static> SyncWorker<S> {
             match cmd {
                 SyncCommand::Pause => self.is_paused = true,
                 SyncCommand::Resume => self.is_paused = false,
-                SyncCommand::ForceResync => self.last_uid_next = 1,
-                SyncCommand::Shutdown => should_shutdown = true,
+                SyncCommand::ForceResync => {
+                    self.last_uid_next = 1;
+                    self.baselined = false;
+                }
+                SyncCommand::Persisted { .. } => {}
+                SyncCommand::Shutdown => {
+                    self.shutdown = true;
+                    should_shutdown = true;
+                }
             }
         }
         should_shutdown
@@ -324,7 +501,7 @@ impl<S: TokenStore + 'static> SyncWorker<S> {
     async fn backoff(&mut self, current: &mut StdDuration, max: StdDuration) {
         tokio::select! {
             _ = sleep(*current) => {},
-            cmd = self.cmd_rx.recv() => { if let Some(SyncCommand::Shutdown) = cmd { /* Will exit on next loop */ } }
+            cmd = self.cmd_rx.recv() => { if let Some(SyncCommand::Shutdown) = cmd { self.shutdown = true; } }
         }
         *current = (*current * 2).min(max);
     }
@@ -358,6 +535,41 @@ mod tests {
             "LAST_30_DAYS".into(),
         );
         (worker, cmd_tx)
+    }
+
+    #[tokio::test]
+    async fn given_stale_ack_when_applied_then_watermark_unchanged() {
+        let (mut worker, _tx) = setup_worker();
+        worker.last_uid_next = 100;
+        assert_eq!(worker.apply_ack(7, 110, 6, 110, true), None);
+        assert_eq!(worker.last_uid_next, 100);
+    }
+
+    #[tokio::test]
+    async fn given_ack_beyond_highest_when_applied_then_clamped() {
+        let (mut worker, _tx) = setup_worker();
+        worker.last_uid_next = 100;
+        assert_eq!(worker.apply_ack(7, 110, 7, 999, true), Some(110));
+        assert_eq!(worker.last_uid_next, 111);
+        assert!(worker.baselined);
+    }
+
+    #[tokio::test]
+    async fn given_partial_ack_when_applied_then_only_prefix_advances() {
+        let (mut worker, _tx) = setup_worker();
+        worker.last_uid_next = 100;
+        assert_eq!(worker.apply_ack(8, 110, 8, 105, true), Some(105));
+        assert_eq!(worker.last_uid_next, 106);
+        assert!(!worker.baselined);
+    }
+
+    #[tokio::test]
+    async fn quarantined_placeholder_fixed_strings() {
+        let h = SyncWorker::<MemoryStore>::placeholder_header(42, Vec::new(), 123);
+        assert!(h.quarantined);
+        assert_eq!(h.subject, "(unreadable message)");
+        assert!(h.from.is_empty());
+        assert!(h.message_id.is_none());
     }
 
     #[tokio::test]

@@ -1180,9 +1180,11 @@ async fn sync_now(
     .await
     {
         Ok(Ok(headers)) => {
-            let n = headers.len() as u32;
+            let mut n = 0u32;
             for h in headers {
-                workers::insert_header(pool, &acc_id, &mailbox, &h).await;
+                if matches!(workers::insert_header(pool, &acc_id, &mailbox, &h).await, Ok(true)) {
+                    n += 1;
+                }
             }
             emit(ui, ctx, Ev::Synced(n));
             let boxes = MailboxRepository::new(pool)
@@ -1278,7 +1280,7 @@ async fn search_server(
         }
     };
     for h in &headers {
-        workers::insert_header(pool, &acc_id, &mailbox, h).await;
+        if workers::insert_header(pool, &acc_id, &mailbox, h).await.is_err() { tracing::warn!("insert_header failed"); }
     }
     let rows = if headers.is_empty() {
         Vec::new()
@@ -1360,11 +1362,10 @@ async fn backfill(
     .await
     {
         Ok(Ok(headers)) => {
-            let n = headers.len() as u32;
             for h in headers {
-                workers::insert_header(pool, &acc_id, &mailbox, &h).await;
+                if workers::insert_header(pool, &acc_id, &mailbox, &h).await.is_err() { tracing::warn!("insert_header failed"); }
             }
-            emit(ui, ctx, Ev::Synced(n));
+            emit(ui, ctx, Ev::Synced(0));
         }
         Ok(Err(e)) => {
             lease.mark_broken();
@@ -1749,6 +1750,24 @@ pub async fn apply_action(
             )
             .await;
     };
+    let opposite = match action {
+        MailAction::Read => Some("unread"),
+        MailAction::Unread => Some("read"),
+        MailAction::Star => Some("unstar"),
+        MailAction::Unstar => Some("star"),
+        _ => None,
+    };
+    if let Some(opposite) = opposite {
+        let _ = sqlx::query(
+            "DELETE FROM pending_actions WHERE account_id=? AND mailbox_name=? AND uid=? AND action=?")
+            .bind(acc_id).bind(mailbox).bind(uid).bind(opposite)
+            .execute(pool).await;
+        queue().await;
+        let _ = sqlx::query(
+            "UPDATE pending_actions SET next_attempt_at=CAST(strftime('%s','now') AS INTEGER)+120 WHERE account_id=? AND mailbox_name=? AND uid=? AND action=?")
+            .bind(acc_id).bind(mailbox).bind(uid).bind(action.as_str())
+            .execute(pool).await;
+    }
     match lease(&lanes().actions, &acc).await {
         Ok(mut lease) => {
             let sess = lease.sess();
@@ -1781,7 +1800,21 @@ pub async fn apply_action(
             if r.is_err() {
                 lease.mark_broken();
                 queue().await;
+                let _ = sqlx::query(
+                    "UPDATE pending_actions SET next_attempt_at=NULL WHERE account_id=? AND mailbox_name=? AND uid=? AND action=?")
+                    .bind(acc_id).bind(mailbox).bind(uid).bind(action.as_str())
+                    .execute(pool).await;
                 emit(ui, ctx, Ev::Info("Offline — action queued".into()));
+            } else if opposite.is_some() {
+                let _ = sqlx::query(
+                    "UPDATE pending_actions SET next_attempt_at=CAST(strftime('%s','now') AS INTEGER)+120 WHERE account_id=? AND mailbox_name=? AND uid=? AND action=?")
+                    .bind(acc_id).bind(mailbox).bind(uid).bind(action.as_str())
+                    .execute(pool).await;
+            } else {
+                let _ = sqlx::query(
+                    "DELETE FROM pending_actions WHERE account_id=? AND mailbox_name=? AND uid=? AND action=?")
+                    .bind(acc_id).bind(mailbox).bind(uid).bind(action.as_str())
+                    .execute(pool).await;
             }
         }
         Err(_) => {

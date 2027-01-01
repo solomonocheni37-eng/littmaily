@@ -371,6 +371,7 @@ pub struct MessageHeader {
     pub references: Vec<String>,
     pub thread_id: String,
     pub thread_subject: String,
+    pub quarantined: bool,
 }
 
 /// Decodes RFC 2047 encoded MIME headers (e.g., `=?UTF-8?Q?...?=`).
@@ -561,6 +562,7 @@ async fn fetch_headers_set(
         let fetch = fetch_result?;
         if let Some(uid) = fetch.uid {
             let envelope = fetch.envelope();
+            let quarantined = envelope.is_none();
             let subject = envelope
                 .and_then(|e| e.subject.as_ref())
                 .map(|cow| decode_mime_header(cow))
@@ -595,7 +597,7 @@ async fn fetch_headers_set(
 
             headers.push(MessageHeader {
                 uid,
-                subject,
+                subject: if quarantined { "(unreadable message)".into() } else { subject },
                 from,
                 date,
                 flags,
@@ -606,7 +608,8 @@ async fn fetch_headers_set(
                 in_reply_to: threading.in_reply_to,
                 references: threading.references,
                 thread_id: threading.thread_id,
-                thread_subject: threading.thread_subject,
+                thread_subject: if quarantined { "(unreadable message)".into() } else { threading.thread_subject },
+                quarantined,
             });
         }
     }

@@ -24,7 +24,8 @@ pub async fn insert_header(
     acc: &str,
     mailbox: &str,
     h: &email_core::MessageHeader,
-) {
+) -> Result<bool, String> {
+
     let flags: Vec<String> = h.flags.iter().map(|f| format!("{f:?}")).collect();
     let fj = serde_json::to_string(&flags).unwrap_or_else(|_| "[]".into());
     let ts = h
@@ -34,23 +35,36 @@ pub async fn insert_header(
         .map(|d| d.timestamp());
     let refs = serde_json::to_string(&h.references).unwrap_or_else(|_| "[]".into());
     let snippet = mime::clean_snippet(h.snippet.as_deref());
-    let _ = sqlx::query(
+    let before: Option<i64> = sqlx::query_scalar(
+        "SELECT id FROM messages WHERE account_id=? AND mailbox_name=? AND uid=?")
+        .bind(acc).bind(mailbox).bind(h.uid as i32)
+        .fetch_optional(pool).await.map_err(|e| e.to_string())?;
+    sqlx::query(
         "INSERT INTO messages (account_id, mailbox_name, uid, subject, sender, date, date_timestamp, flags, size, has_attachments, snippet, blob_hash, attachment_names, message_id, in_reply_to, references_json, thread_id, thread_subject)
          VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
          ON CONFLICT(account_id, mailbox_name, uid) DO UPDATE SET
            subject=excluded.subject, sender=excluded.sender, date=excluded.date,
-           date_timestamp=excluded.date_timestamp, flags=excluded.flags, size=excluded.size,
+           date_timestamp=excluded.date_timestamp,
+           flags=CASE WHEN EXISTS (
+             SELECT 1 FROM pending_actions
+             WHERE account_id=messages.account_id
+               AND mailbox_name=messages.mailbox_name
+               AND uid=messages.uid
+               AND action IN ('read','unread','star','unstar')
+           ) THEN messages.flags ELSE excluded.flags END,
+           size=excluded.size,
            has_attachments=excluded.has_attachments, attachment_names=excluded.attachment_names,
            message_id=excluded.message_id, in_reply_to=excluded.in_reply_to,
            references_json=excluded.references_json, thread_id=excluded.thread_id,
-           thread_subject=excluded.thread_subject")
+           thread_subject=excluded.thread_subject WHERE ? = 0")
         .bind(acc).bind(mailbox).bind(h.uid as i32)
         .bind(&h.subject).bind(&h.from).bind(h.date.as_deref()).bind(ts)
         .bind(&fj).bind(h.size as i32).bind(h.attachment_names.is_some())
         .bind(snippet.as_deref()).bind::<Option<String>>(None).bind(h.attachment_names.as_deref())
         .bind(h.message_id.as_deref()).bind(h.in_reply_to.as_deref()).bind(&refs)
-        .bind(&h.thread_id).bind(&h.thread_subject)
-        .execute(pool).await;
+        .bind(&h.thread_id).bind(&h.thread_subject).bind(h.quarantined as i32)
+        .execute(pool).await.map_err(|e| e.to_string())?;
+    Ok(before.is_none())
 }
 
 pub fn spawn_all(
@@ -112,7 +126,11 @@ async fn sync_manager(
         {
             let mut w = map.lock().unwrap();
             w.retain(|id, (tx, handle)| {
-                if ids.contains(id) {
+                if handle.is_finished() {
+                    tracing::warn!("sync worker for {id} finished, respawning");
+                    let _ = tx.try_send(SyncCommand::Shutdown);
+                    false
+                } else if ids.contains(id) {
                     true
                 } else {
                     let _ = tx.try_send(SyncCommand::Shutdown);
@@ -181,6 +199,7 @@ async fn sync_manager(
                 acc.sync_window.clone(),
             );
             let handle = tokio::spawn(worker.run());
+            let ack_tx = cmd_tx.clone();
             map.lock().unwrap().insert(acc.id.clone(), (cmd_tx, handle));
 
             let (p, u, c, acc_id, mb) = (
@@ -191,28 +210,56 @@ async fn sync_manager(
                 inbox.clone(),
             );
             tokio::spawn(async move {
-                while let Ok(event) = ev_rx.recv().await {
+                loop {
+                    let event = match ev_rx.recv().await {
+                        Ok(e) => e,
+                        Err(broadcast::error::RecvError::Lagged(n)) => {
+                            tracing::warn!("sync listener lagged by {n}, skipping ahead");
+                            continue;
+                        }
+                        Err(broadcast::error::RecvError::Closed) => break,
+                    };
                     match event {
-                        SyncEvent::NewMessages(headers) => {
-                            let mut n = 0;
+                        SyncEvent::NewMessages { headers, initial, batch, highest } => {
+                            let mut n = 0usize;
+                            let mut ack_up_to = headers
+                                .first()
+                                .map(|h| h.uid.saturating_sub(1))
+                                .unwrap_or(0);
                             for h in &headers {
-                                let before: Option<i64> = sqlx::query_scalar(
-                                    "SELECT id FROM messages WHERE account_id=? AND mailbox_name=? AND uid=?")
-                                    .bind(&acc_id).bind(&mb).bind(h.uid as i32)
-                                    .fetch_optional(&p).await.unwrap_or(None);
-                                insert_header(&p, &acc_id, &mb, h).await;
-                                if before.is_none() {
-                                    n += 1;
+                                match insert_header(&p, &acc_id, &mb, h).await {
+                                    Ok(inserted) => {
+                                        if inserted {
+                                            n += 1;
+                                        }
+                                        ack_up_to = h.uid;
+                                    }
+                                    Err(_) => {
+                                        tracing::warn!(
+                                            "sync {mb}: insert uid {} failed, ack stops at {ack_up_to}",
+                                            h.uid
+                                        );
+                                        break;
+                                    }
                                 }
                             }
-                            if n > 0 {
+                            ack_up_to = ack_up_to.min(highest);
+                            let _ = ack_tx
+                                .send(SyncCommand::Persisted { batch, up_to: ack_up_to })
+                                .await;
+                            tracing::info!("sync {mb}: ack batch {batch} up_to {ack_up_to}");
+                            tracing::info!(
+                                "sync {mb}: {} fetched, {n} inserted, initial={initial}",
+                                headers.len()
+                            );
+                            if initial || n > 0 {
                                 emit(
                                     &u,
                                     &c,
                                     Ev::NewMail {
                                         account: acc_id.clone(),
                                         mailbox: mb.clone(),
-                                        count: n,
+                                        count: if initial { 0 } else { n },
                                     },
                                 );
                             }
@@ -226,7 +273,14 @@ async fn sync_manager(
                             let local: Vec<(i32, String)> = sqlx::query_as(
                                 "SELECT uid, flags FROM messages WHERE account_id=? AND mailbox_name=?")
                                 .bind(&acc_id).bind(&mb).fetch_all(&p).await.unwrap_or_default();
+                            let pending_flags: HashSet<u32> = sqlx::query_scalar(
+                                "SELECT uid FROM pending_actions WHERE account_id=? AND mailbox_name=? AND action IN ('read','unread','star','unstar')")
+                                .bind(&acc_id).bind(&mb).fetch_all(&p).await.unwrap_or_default()
+                                .into_iter().map(|u: i32| u as u32).collect();
                             for (uid, flags) in &updates {
+                                if pending_flags.contains(uid) {
+                                    continue;
+                                }
                                 let fj = serde_json::to_string(
                                     &flags.iter().map(|f| format!("{f:?}")).collect::<Vec<_>>(),
                                 )
